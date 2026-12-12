@@ -29,6 +29,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/noaahh/engram/internal/config"
 	"github.com/noaahh/engram/internal/fsutil"
@@ -102,9 +103,7 @@ type Git struct {
 	lastPushError string
 	conflicts     []vaultsync.ConflictRecord
 
-	loopMu sync.Mutex
-	stop   chan struct{}
-	done   chan struct{}
+	loop Loop
 }
 
 // New returns the Syncer for cfg: git sync when it is enabled, a no-op otherwise.
@@ -250,21 +249,31 @@ func (g *Git) dirtyTracked() []string {
 	return paths
 }
 
-// writeConflictCopy writes data to a new file next to relPath and returns
-// its vault-relative path. The file is created exclusively and never through
-// a symlink: the merge has just checked out the remote's files, and a remote
-// that plants a symlink at the next conflict copy's name must not get the
-// local version written wherever that link points.
 func (g *Git) writeConflictCopy(relPath string, data []byte) (string, error) {
+	return WriteConflictCopy(g.vault, relPath, data)
+}
+
+// WriteConflictCopy writes data to a new file next to relPath, named
+// <stem>.conflict-<YYYYMMDD-HHMMSS><suffix>, and returns its vault-relative
+// path. The file is created exclusively and never through a symlink: the
+// merge has just checked out the remote's files, and a remote that plants a
+// symlink at the next conflict copy's name must not get the local version
+// written wherever that link points.
+func WriteConflictCopy(vault, relPath string, data []byte) (string, error) {
 	stamp := time.Now().UTC().Format("20060102-150405")
 	dir, name := path.Split(relPath)
 	suffix := fsutil.Suffix(name)
 	stem := strings.TrimSuffix(name, suffix)
-	parent := filepath.Join(g.vault, dir)
+	// Keep the name within 255 bytes, cutting the stem on a rune boundary.
+	for len(stem)+len(".conflict-")+len(stamp)+4+len(suffix) > 255 && stem != "" {
+		_, size := utf8.DecodeLastRuneInString(stem)
+		stem = stem[:len(stem)-size]
+	}
+	parent := filepath.Join(vault, dir)
 	if err := os.MkdirAll(parent, 0o777); err != nil {
 		return "", err
 	}
-	if real := fsutil.Resolve(parent); !fsutil.IsRelativeTo(real, fsutil.Resolve(g.vault)) {
+	if real := fsutil.Resolve(parent); !fsutil.IsRelativeTo(real, fsutil.Resolve(vault)) {
 		return "", fmt.Errorf("conflict copy for %s would be written outside the vault", relPath)
 	}
 	for counter := 0; counter < 1000; counter++ {
@@ -273,7 +282,7 @@ func (g *Git) writeConflictCopy(relPath string, data []byte) (string, error) {
 			tag = fmt.Sprintf("%s-%d", stamp, counter)
 		}
 		candidate := dir + stem + ".conflict-" + tag + suffix
-		f, err := os.OpenFile(filepath.Join(g.vault, candidate), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o666)
+		f, err := os.OpenFile(filepath.Join(vault, candidate), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o666)
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
@@ -285,7 +294,7 @@ func (g *Git) writeConflictCopy(relPath string, data []byte) (string, error) {
 			err = cerr
 		}
 		if err != nil {
-			os.Remove(filepath.Join(g.vault, candidate))
+			os.Remove(filepath.Join(vault, candidate))
 			return "", err
 		}
 		return candidate, nil
@@ -648,51 +657,63 @@ func (g *Git) PushPending() (bool, string) {
 	return false, errLine
 }
 
-func (g *Git) pullLoop(stop, done chan struct{}) {
-	defer close(done)
-	interval := time.Duration(g.cfg.GitPullInterval * float64(time.Second))
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-timer.C:
-		}
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					g.setPullError(fmt.Sprintf("periodic pull failed: %v", r))
-				}
-			}()
-			g.Pull("periodic")
-			g.PushPending()
-		}()
-		timer.Reset(interval)
-	}
-}
-
 // Start begins periodic background pulling when an interval is set.
 func (g *Git) Start() {
 	if !g.Enabled() || g.cfg.GitPullInterval <= 0 {
 		return
 	}
-	g.loopMu.Lock()
-	defer g.loopMu.Unlock()
-	if g.stop != nil {
-		return
-	}
-	g.stop = make(chan struct{})
-	g.done = make(chan struct{})
-	go g.pullLoop(g.stop, g.done)
+	g.loop.Start(time.Duration(g.cfg.GitPullInterval*float64(time.Second)), func() {
+		defer func() {
+			if r := recover(); r != nil {
+				g.setPullError(fmt.Sprintf("periodic pull failed: %v", r))
+			}
+		}()
+		g.Pull("periodic")
+		g.PushPending()
+	})
 }
 
 // Stop ends periodic pulling, waiting up to two seconds for a sync in progress.
-func (g *Git) Stop() {
-	g.loopMu.Lock()
-	stop, done := g.stop, g.done
-	g.stop, g.done = nil, nil
-	g.loopMu.Unlock()
+func (g *Git) Stop() { g.loop.Stop() }
+
+// Loop runs a function in the background at an interval until Stop.
+type Loop struct {
+	mu   sync.Mutex
+	stop chan struct{}
+	done chan struct{}
+}
+
+// Start runs f every interval, the first time one interval from now. It
+// does nothing when the loop already runs.
+func (l *Loop) Start(interval time.Duration, f func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stop != nil {
+		return
+	}
+	l.stop, l.done = make(chan struct{}), make(chan struct{})
+	go func(stop, done chan struct{}) {
+		defer close(done)
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-timer.C:
+			}
+			f()
+			timer.Reset(interval)
+		}
+	}(l.stop, l.done)
+}
+
+// Stop ends the loop, waiting up to two seconds for a run in progress.
+func (l *Loop) Stop() {
+	l.mu.Lock()
+	stop, done := l.stop, l.done
+	l.stop, l.done = nil, nil
+	l.mu.Unlock()
 	if stop == nil {
 		return
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -26,11 +27,13 @@ commands:
   init --remote URL              Create an encrypted vault on an empty remote, with this machine as its member
   join --remote URL [--publish-existing]
                                  Join a vault a member added this machine to
-  members                        List the members as of the last sync
-  add RECIPIENT LABEL            Add a member and re-encrypt everything to the new set
-  remove RECIPIENT|LABEL         Remove a member and re-encrypt everything to the rest
-  reencrypt                      Re-encrypt every object to the current members
-  sync                           Pull and push once
+  members                        List the members
+  add RECIPIENT LABEL            Give a new member a copy of the vault's keys
+  remove RECIPIENT|LABEL         Remove a member, rotate the vault key and re-encrypt every current note
+  reencrypt                      Re-encrypt notes still encrypted to an older vault key
+  sync                           Sync once
+  log PATH                       List the commits that changed a note, on every side of a merge
+  show REV PATH                  Print a note as of a commit
 
 options:
   --vault VAULT                  Vault path (overrides ENGRAM_VAULT)
@@ -38,227 +41,175 @@ options:
   -h, --help                     Show this help
 `
 
-type cryptArgs struct {
-	cmd             string
-	positional      []string
-	vault           *string
-	identity        *string
-	remote          string
-	label           string
-	publishExisting bool
+// cryptCommands maps each command to its number of arguments and the
+// options it takes besides --vault and --identity (and --publish-existing
+// for join).
+var cryptCommands = map[string]struct {
+	args  int
+	flags []string
+}{
+	"keygen": {0, []string{"label"}}, "whoami": {}, "init": {0, []string{"remote"}},
+	"join": {0, []string{"remote"}}, "members": {}, "add": {2, nil}, "remove": {1, nil},
+	"reencrypt": {}, "sync": {}, "log": {1, nil}, "show": {2, nil},
 }
-
-func parseCryptArgs(argv []string) (*cryptArgs, error) {
-	a := &cryptArgs{}
-	for i := 0; i < len(argv); i++ {
-		tok := argv[i]
-		if tok == "-h" || tok == "--help" {
-			return nil, errHelp
-		}
-		if !strings.HasPrefix(tok, "--") {
-			if a.cmd == "" {
-				a.cmd = tok
-			} else {
-				a.positional = append(a.positional, tok)
-			}
-			continue
-		}
-		if tok == "--publish-existing" {
-			a.publishExisting = true
-			continue
-		}
-		name, value, hasValue := strings.Cut(tok, "=")
-		if !hasValue {
-			if i+1 >= len(argv) {
-				return nil, fmt.Errorf("argument %s: expected one argument", name)
-			}
-			i++
-			value = argv[i]
-		}
-		switch name {
-		case "--vault":
-			a.vault = &value
-		case "--identity":
-			a.identity = &value
-		case "--remote":
-			a.remote = value
-		case "--label":
-			a.label = value
-		default:
-			return nil, fmt.Errorf("unrecognized option %s", name)
-		}
-	}
-	if a.cmd == "" {
-		return nil, errHelp
-	}
-	reject := func(flag string) error {
-		return fmt.Errorf("%s is not valid for `engram crypt %s`", flag, a.cmd)
-	}
-	switch {
-	case a.label != "" && a.cmd != "keygen":
-		return nil, reject("--label")
-	case a.remote != "" && a.cmd != "init" && a.cmd != "join":
-		return nil, reject("--remote")
-	case a.publishExisting && a.cmd != "join":
-		return nil, reject("--publish-existing")
-	}
-	return a, nil
-}
-
-var errHelp = errors.New("help")
 
 func cmdCrypt(argv []string, stdout, stderr io.Writer, getenv func(string) (string, bool)) int {
-	a, err := parseCryptArgs(argv)
-	if errors.Is(err, errHelp) {
+	if len(argv) == 0 || argv[0] == "-h" || argv[0] == "--help" {
 		io.WriteString(stdout, cryptHelp)
 		return 0
+	}
+	cmd, args, opts := argv[0], []string(nil), map[string]*string{}
+	spec, ok := cryptCommands[cmd]
+	fs := flag.NewFlagSet("engram crypt "+cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	for _, name := range append([]string{"vault", "identity"}, spec.flags...) {
+		opts[name] = fs.String(name, "", "")
+	}
+	publish := fs.Bool("publish-existing", false, "")
+	err := fs.Parse(argv[1:])
+	for ; err == nil && fs.NArg() > 0; err = fs.Parse(fs.Args()[1:]) {
+		args = append(args, fs.Arg(0)) // options may follow arguments
+	}
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		io.WriteString(stdout, cryptHelp)
+		return 0
+	case !ok:
+		err = fmt.Errorf("unknown command %q", cmd)
+	case err == nil && (len(args) != spec.args || *publish && cmd != "join" || opts["remote"] != nil && *opts["remote"] == ""):
+		err = fmt.Errorf("wrong arguments for %s; see engram crypt --help", cmd)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "engram crypt: error: %v\n", err)
 		return 2
 	}
-	identity := func() string {
-		if a.identity != nil {
-			return fsutil.ExpandUser(*a.identity)
-		}
-		if v, ok := getenv("ENGRAM_CRYPT_IDENTITY"); ok && strings.TrimSpace(v) != "" {
-			return fsutil.ExpandUser(strings.TrimSpace(v))
-		}
-		return fsutil.ExpandUser(config.DefaultCryptIdentity)
+	identity := fsutil.ExpandUser(config.DefaultCryptIdentity)
+	if v, ok := getenv("ENGRAM_CRYPT_IDENTITY"); ok && strings.TrimSpace(v) != "" {
+		identity = fsutil.ExpandUser(strings.TrimSpace(v))
 	}
-	switch a.cmd {
+	if *opts["identity"] != "" {
+		identity = fsutil.ExpandUser(*opts["identity"])
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "error: %v\n", cryptsync.Redact(err.Error()))
+		return 1
+	}
+	switch cmd {
 	case "keygen":
-		label := a.label
+		label := *opts["label"]
 		if label == "" {
 			label = defaultLabel()
 		}
-		id, err := cryptsync.GenerateIdentity(identity(), label)
+		id, err := cryptsync.GenerateIdentity(identity, label)
 		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
+			return fail(err)
 		}
 		fmt.Fprintf(stdout, "Created %s (readable only by you).\n\nSend this to a member of the vault, who adds this machine with:\n"+
-			"  engram crypt add %s %s\n", identity(), id.Recipient(), id.Label)
+			"  engram crypt add %s %s\n", identity, id.Recipient(), id.Label)
 		return 0
 	case "whoami":
-		id, err := cryptsync.LoadIdentity(identity())
+		id, err := cryptsync.LoadIdentity(identity)
 		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
+			return fail(err)
 		}
 		fmt.Fprintf(stdout, "label: %s\nkey: %s\n", id.Label, id.Recipient())
 		return 0
 	}
 
-	cfg, err := config.Load(getenv, config.Overrides{Vault: a.vault})
+	var vaultOpt *string
+	if *opts["vault"] != "" {
+		vaultOpt = opts["vault"]
+	}
+	cfg, err := config.Load(getenv, config.Overrides{Vault: vaultOpt})
+	if err == nil && !fsutil.IsDir(cfg.Vault) {
+		err = fmt.Errorf("vault not found at %s", cfg.Vault)
+	}
+	if err == nil {
+		cfg.CryptIdentity = identity
+		err = cfg.ValidateCryptDir()
+	}
+	if err == nil && cfg.GitSync {
+		err = errors.New("ENGRAM_GIT_SYNC is set; encrypted sync replaces it, unset it first")
+	}
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	if !fsutil.IsDir(cfg.Vault) {
-		fmt.Fprintf(stderr, "error: vault not found at %s\n", cfg.Vault)
-		return 1
-	}
-	cfg.CryptIdentity = identity()
-	if err := cfg.ValidateCryptDir(); err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	if cfg.GitSync {
-		fmt.Fprintln(stderr, "error: ENGRAM_GIT_SYNC is set; encrypted sync replaces it, unset it first")
-		return 1
+		return fail(err)
 	}
 	c := cryptsync.New(cfg, &sync.Mutex{}, nil)
 	var res vaultsync.Result
-	switch a.cmd {
+	var out string
+	switch cmd {
 	case "init":
-		if a.remote == "" {
-			fmt.Fprintln(stderr, "engram crypt: error: init needs --remote URL")
-			return 2
-		}
-		res, err = c.Init(a.remote)
-		if err == nil {
-			fmt.Fprintf(stdout, "Initialized an encrypted vault for %s in %s.\nSet ENGRAM_CRYPT_SYNC=1 for the server to sync it.\n", cfg.Vault, c.Dir())
-		}
+		res, err = c.Init(*opts["remote"])
+		out = fmt.Sprintf("Initialized an encrypted vault for %s in %s.\nSet ENGRAM_CRYPT_SYNC=1 for the server to sync it.\n", cfg.Vault, c.Dir())
 	case "join":
-		if a.remote == "" {
-			fmt.Fprintln(stderr, "engram crypt: error: join needs --remote URL")
-			return 2
-		}
-		var info cryptsync.JoinInfo
-		info, res, err = c.Join(a.remote, a.publishExisting)
+		var existing []string
+		existing, res, err = c.Join(*opts["remote"], *publish)
 		if errors.Is(err, cryptsync.ErrNonEmptyVault) {
-			fmt.Fprintf(stdout, "This vault folder already holds %d file(s) that joining would merge with the shared vault and publish:\n", info.ExistingCount)
-			for _, p := range info.ExistingSample {
+			fmt.Fprintf(stdout, "This vault folder already holds %d file(s) that joining would publish:\n", len(existing))
+			for i, p := range existing {
+				if i == 20 {
+					fmt.Fprintf(stdout, "  ... and %d more\n", len(existing)-i)
+					break
+				}
 				fmt.Fprintf(stdout, "  %s\n", p)
 			}
-			if info.ExistingCount > len(info.ExistingSample) {
-				fmt.Fprintf(stdout, "  ... and %d more\n", info.ExistingCount-len(info.ExistingSample))
-			}
-			fmt.Fprintln(stdout, "\nNothing is deleted: files that differ from the shared version are kept as conflict copies.\n"+
-				"Run join again with --publish-existing to go ahead.")
-			fmt.Fprintln(stderr, "error: vault folder is not empty; pass --publish-existing to confirm")
-			return 1
+			fmt.Fprintln(stdout, "\nNothing is overwritten: a file that differs from the shared version stays, and the shared\n"+
+				"version is saved next to it as a conflict copy. Run join again with --publish-existing to go ahead.")
 		}
 		if err == nil {
-			fmt.Fprintf(stdout, "Joined. The vault has these members:\n")
-			for _, m := range info.Members {
-				fmt.Fprintf(stdout, "  %s  %s\n", m.Label, m.Recipient)
-			}
-			fmt.Fprintf(stdout, "The vault is decrypted into %s.\nSet ENGRAM_CRYPT_SYNC=1 for the server to sync it.\n", cfg.Vault)
+			out = fmt.Sprintf("Joined. The vault is decrypted into %s.\nSet ENGRAM_CRYPT_SYNC=1 for the server to sync it.\n", cfg.Vault) + members(c)
 		}
 	case "members":
-		var report string
-		report, err = c.MembersReport()
-		if err == nil {
-			io.WriteString(stdout, report)
-		}
+		out = members(c)
 	case "add":
-		if len(a.positional) != 2 {
-			fmt.Fprintln(stderr, "engram crypt: error: add needs the member's key and a label: engram crypt add age1pq1... LABEL")
-			return 2
-		}
 		var m cryptsync.Member
-		m, res, err = c.Add(a.positional[0], a.positional[1])
-		if err == nil {
-			fmt.Fprintf(stdout, "Added %s and re-encrypted the vault to every member.\n"+
-				"The new key can read every note in the vault, all current notes and their history included.\n"+
-				"It also needs access to the git repository on the host to sync.\n", m.Label)
-		}
+		m, res, err = c.Add(args[0], args[1])
+		out = fmt.Sprintf("Added %s. The new key can read every note in the vault, its history included.\n"+
+			"It also needs access to the git repository on the host to sync.\n", m.Label)
 	case "remove":
-		if len(a.positional) != 1 {
-			fmt.Fprintln(stderr, "engram crypt: error: remove needs one member, by key or label")
-			return 2
-		}
 		var m cryptsync.Member
-		m, res, err = c.Remove(a.positional[0])
-		if err == nil {
-			fmt.Fprintf(stdout, "Removed %s and re-encrypted the vault to the remaining members.\n"+
-				"%s keeps everything they already synced, including the history, and can still decrypt it.\n"+
-				"Now revoke their access to the git repository on the host.\n", m.Label, m.Label)
-		}
+		m, res, err = c.Remove(args[0])
+		out = fmt.Sprintf("Removed %s, rotated the vault key and re-encrypted every current note.\n"+
+			"%s keeps everything they already synced, history included, and can still decrypt it:\n"+
+			"versions in the history stay under the key they were written with.\n"+
+			"Now revoke their access to the git repository on the host.\n", m.Label, m.Label)
 	case "reencrypt":
 		res, err = c.Reencrypt()
-		if err == nil {
-			fmt.Fprintln(stdout, "Re-encrypted every object to the current members.")
-		}
+		out = "Every note is encrypted to the newest vault key.\n"
 	case "sync":
 		res, err = c.Sync()
-		if err == nil {
-			fmt.Fprintf(stdout, "Synced (pulled changes: %v, pushed: %v).\n", res.Changed, res.Pushed)
-		}
-	default:
-		fmt.Fprintf(stderr, "engram crypt: error: unknown command %q\n\n%s", a.cmd, cryptHelp)
-		return 2
+		out = fmt.Sprintf("Synced (vault changed: %v, pushed: %v).\n", res.Changed, res.Pushed)
+	case "log":
+		var lines []string
+		lines, err = c.Log(args[0])
+		out = strings.Join(append(lines, ""), "\n")
+	case "show":
+		var b []byte
+		b, err = c.Show(args[0], args[1])
+		out = string(b)
+	}
+	if err == nil {
+		io.WriteString(stdout, out)
 	}
 	for _, w := range res.Warnings {
 		fmt.Fprintf(stdout, "WARNING: %s\n", w)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", cryptsync.Redact(err.Error()))
-		return 1
+		return fail(err)
 	}
 	return 0
+}
+
+func members(c *cryptsync.Crypt) string {
+	ms, err := c.Members()
+	if err != nil {
+		return "WARNING: " + err.Error() + "\n"
+	}
+	out := fmt.Sprintf("%d members:\n", len(ms))
+	for _, m := range ms {
+		out += fmt.Sprintf("  %s  %s\n", m.Label, m.Recipient)
+	}
+	return out
 }
 
 var labelChars = regexp.MustCompile(`[^A-Za-z0-9._@+-]+`)
@@ -266,14 +217,9 @@ var labelChars = regexp.MustCompile(`[^A-Za-z0-9._@+-]+`)
 func defaultLabel() string {
 	host, _ := os.Hostname()
 	host, _, _ = strings.Cut(host, ".")
-	user := os.Getenv("USER")
-	label := labelChars.ReplaceAllString(user+"@"+host, "-")
-	label = strings.Trim(label, "-@")
+	label := strings.Trim(labelChars.ReplaceAllString(os.Getenv("USER")+"@"+host, "-"), "-@")
 	if label == "" {
 		label = "member"
 	}
-	if len(label) > 64 {
-		label = label[:64]
-	}
-	return label
+	return label[:min(len(label), 64)]
 }

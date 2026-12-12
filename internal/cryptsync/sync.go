@@ -1,45 +1,32 @@
-// Package cryptsync synchronises a plaintext vault through a git remote
-// that holds only ciphertext.
+// Package cryptsync syncs a plaintext vault through a git remote that holds
+// only ciphertext.
 //
-// Each machine keeps its vault as ordinary files and, in a dot folder next
-// to them, a bare git repository that only engram writes. The repository's
-// tree holds one age-encrypted object per vault file under a random id, with
-// the file's path inside the ciphertext, and an encrypted members file.
-// git only stores and moves ciphertext; merging is done by engram on
-// decrypted text, with the rules of engram's plain git sync. Everyone who
-// can write to the remote is trusted; the remote's host is not trusted to
-// read. See docs/encrypted-sync.md.
+// Each machine keeps its vault as ordinary files and, in a dot folder, an
+// ordinary git repository of encrypted files. The note at path P is the
+// file named by an HMAC of P, so git sees edits, deletions and two people
+// creating one note as changes to one file and does the merging. A mirror
+// step moves changes between the vault and that repository. See
+// docs/encrypted-sync.md.
 package cryptsync
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/noaahh/engram/internal/config"
 	"github.com/noaahh/engram/internal/fsutil"
-	"github.com/noaahh/engram/internal/textutil"
+	"github.com/noaahh/engram/internal/gitsync"
 	"github.com/noaahh/engram/internal/vaultsync"
 )
 
-// DefaultBranch is the remote branch when ENGRAM_GIT_BRANCH is not set.
-const DefaultBranch = "main"
-
-const (
-	pushAttempts       = 3
-	lockWait           = 20 * time.Second
-	maxRecords         = 20
-	defaultMaxDeferred = 64
-)
-
-// NotMemberError means this machine's key cannot read the remote: it was
-// never added, it was removed, the identity file holds another key, or the
-// remote went back to a state from before this machine was added.
+// NotMemberError means this machine has no keyring copy it can read: it
+// was never added, it was removed, or its identity file holds another key.
 type NotMemberError struct{ Msg string }
 
 func (e *NotMemberError) Error() string { return e.Msg }
@@ -49,36 +36,19 @@ type Crypt struct {
 	cfg       *config.Config
 	vault     string
 	dir       string
+	branch    string
 	vaultLock *sync.Mutex
 	onChanged func()
-	repo      *repo
 
-	// Hook runs at named steps of a sync. A non-nil error stops the sync
-	// there, as a crash would; tests use it.
+	// Hook runs at the named steps of a sync ("mirror-out", "resolved",
+	// "merge", "mirror-in", "push"); an error stops the sync there, as a
+	// crash would. Tests use it.
 	Hook func(step string) error
 
-	// maxDeferred overrides the deferral bound when positive; tests use it.
-	maxDeferred int
-
-	ciOnce sync.Once
-	ci     bool
-
-	// Counters for tests and measurements.
-	Encrypted atomic.Int64
-	Decrypted atomic.Int64
-
-	stateMu         sync.Mutex
-	lastPullAt      string
-	lastPullError   string
-	lastPushAt      string
-	lastPushError   string
-	pendingWarnings []string
-	shownStanding   []string
-	shownPending    map[string]bool
-
-	loopMu sync.Mutex
-	stop   chan struct{}
-	done   chan struct{}
+	mu       sync.Mutex
+	lastSync string   // time of the last sync without error
+	warnings []string // warnings and error of the last sync, repeated by doctor
+	loop     gitsync.Loop
 }
 
 // New returns the encrypted syncer for cfg.
@@ -86,504 +56,405 @@ func New(cfg *config.Config, vaultLock *sync.Mutex, onPullChanged func()) *Crypt
 	cfg.Normalize()
 	branch := cfg.GitBranch
 	if branch == "" {
-		branch = DefaultBranch
+		branch = "main"
 	}
-	return &Crypt{
-		cfg: cfg, vault: cfg.Vault, dir: cfg.CryptDir, vaultLock: vaultLock, onChanged: onPullChanged,
-		repo: &repo{dir: cfg.CryptDir, remote: cfg.GitRemote, branch: branch},
-	}
+	return &Crypt{cfg: cfg, vault: cfg.Vault, dir: cfg.CryptDir, branch: branch, vaultLock: vaultLock, onChanged: onPullChanged}
 }
 
 // Enabled reports whether encrypted sync is switched on.
 func (c *Crypt) Enabled() bool { return c.cfg.CryptSync }
 
-// Dir is the encrypted repository folder.
+// Dir is the encrypted repository.
 func (c *Crypt) Dir() string { return c.dir }
 
-func (c *Crypt) deferLimit() int {
-	if c.maxDeferred > 0 {
-		return c.maxDeferred
+// abort carries an error out of the steps of a sync, which stop at the
+// first one; every exported method recovers it with catch.
+type abort struct{ err error }
+
+func check(err error) {
+	if err != nil {
+		panic(abort{err})
 	}
-	return defaultMaxDeferred
 }
 
-func (c *Crypt) hook(step string) error {
-	if c.Hook == nil {
-		return nil
+func catch(err *error) {
+	if r := recover(); r != nil {
+		a, ok := r.(abort)
+		if !ok {
+			panic(r)
+		}
+		*err = a.err
 	}
-	return c.Hook(step)
 }
 
-func (c *Crypt) caseInsensitive() bool {
-	c.ciOnce.Do(func() { c.ci = caseInsensitive(c.vault) })
-	return c.ci
+func (c *Crypt) step(name string) {
+	if c.Hook != nil {
+		check(c.Hook(name))
+	}
 }
-
-func (c *Crypt) identity() (*Identity, error) { return LoadIdentity(c.cfg.CryptIdentity) }
 
 func stamp() string { return time.Now().UTC().Format("2006-01-02 15:04") + " UTC" }
 
-func (c *Crypt) setPull(err string) {
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	if err == "" {
-		c.lastPullAt, c.lastPullError = stamp(), ""
-	} else {
-		c.lastPullError = err
+// session is the state of one sync.
+type session struct {
+	c    *Crypt
+	me   *Identity
+	kr   *keyring
+	idx  *index
+	scan *scanResult
+	res  *vaultsync.Result
+	// mixed is set when a merge joins two sides with different newest
+	// vault identities, so objects at the head may be under an older one.
+	mixed bool
+}
+
+func (s *session) warn(format string, args ...any) {
+	if w := fmt.Sprintf(format, args...); !slices.Contains(s.res.Warnings, w) {
+		s.res.Warnings = append(s.res.Warnings, w)
 	}
 }
 
-func (c *Crypt) setPush(err string) {
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	if err == "" {
-		c.lastPushAt, c.lastPushError = stamp(), ""
-	} else {
-		c.lastPushError = err
+// open loads the identity, takes the repository lock and finishes what an
+// interrupted sync left: it aborts a merge engram started, drops
+// uncommitted changes (they are rebuilt from the vault and the index) and
+// mirrors in what the index has not seen. The caller holds the vault lock
+// and calls the returned function when done.
+func (c *Crypt) open(res *vaultsync.Result) (*session, func()) {
+	me, err := LoadIdentity(c.cfg.CryptIdentity)
+	check(err)
+	if !fsutil.Exists(c.gitDir()) {
+		check(fmt.Errorf("encrypted sync is not set up in %s; run `engram crypt init` or `engram crypt join`", c.dir))
 	}
-}
-
-// recordBackgroundWarnings keeps the warnings of a sync no tool asked for,
-// so the next tool response shows them.
-func (c *Crypt) recordBackgroundWarnings(ws []string) {
-	if len(ws) == 0 {
-		return
-	}
-	if stateExists(c.dir) {
-		if unlock, err := flock(c.dir, lockWait); err == nil {
-			defer unlock()
-			if st, err := loadState(c.dir); err == nil {
-				st.addPendingWarnings(ws...)
-				if saveState(c.dir, st) == nil {
-					return
-				}
-			}
-		}
-	}
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	c.pendingWarnings = appendUnique(c.pendingWarnings, ws...)
-	if len(c.pendingWarnings) > maxRecords {
-		c.pendingWarnings = c.pendingWarnings[len(c.pendingWarnings)-maxRecords:]
-	}
-}
-
-func appendUnique(dst []string, src ...string) []string {
-	for _, w := range src {
-		if w != "" && !slices.Contains(dst, w) {
-			dst = append(dst, w)
-		}
-	}
-	return dst
-}
-
-// attachWarnings adds the standing deferrals and any undelivered background
-// warnings to a tool result, and drains the latter.
-func (c *Crypt) attachWarnings(res *vaultsync.Result) {
-	var extra []string
-	if stateExists(c.dir) {
-		if unlock, err := flock(c.dir, lockWait); err == nil {
-			if st, err := loadState(c.dir); err == nil {
-				extra = appendUnique(extra, deferredList(st.Deferred)...)
-				if len(st.PendingWarnings) > 0 {
-					extra = appendUnique(extra, st.PendingWarnings...)
-					st.PendingWarnings = nil
-					_ = saveState(c.dir, st)
-				}
-			}
+	unlock := c.lock()
+	opened := false
+	defer func() {
+		if !opened {
 			unlock()
 		}
+	}()
+	s := &session{c: c, me: me, res: res, idx: c.loadIndex()}
+	if merging := fsutil.Exists(c.gitDir() + "/MERGE_HEAD"); merging && !fsutil.Exists(c.markerPath()) {
+		check(fmt.Errorf("a git merge that engram did not start is in progress in %s; sync waits until it is committed or aborted", c.dir))
+	} else if merging {
+		c.must("merge", "--abort")
 	}
-	c.stateMu.Lock()
-	extra = appendUnique(extra, c.pendingWarnings...)
-	c.pendingWarnings = nil
-	c.stateMu.Unlock()
-	res.Warnings = appendUnique(res.Warnings, extra...)
+	// Lock files a killed git command left behind; engram's own lock
+	// keeps every other engram process out.
+	for _, f := range []string{"index.lock", "HEAD.lock", "ORIG_HEAD.lock", "packed-refs.lock", "refs/heads/" + c.branch + ".lock", c.remoteRef() + ".lock"} {
+		os.Remove(filepath.Join(c.gitDir(), f))
+	}
+	if c.head() != "" {
+		os.Remove(c.markerPath())
+		c.must("reset", "-q", "--hard")
+		c.must("clean", "-qfd")
+	}
+	// Without a local keyring copy, the remote decides: this machine may
+	// have been added (back) since, and its own commits may be under an
+	// older vault identity.
+	cipher, _ := os.ReadFile(c.dir + "/" + memberPath(me.Recipient()))
+	if s.addKeyring(cipher) == nil {
+		s.mixed = true
+		remote := c.fetch()
+		cipher, err := c.git("cat-file", "blob", remote+":"+memberPath(me.Recipient()))
+		if remote == "" || err != nil || s.addKeyring([]byte(cipher)) == nil {
+			check(&NotMemberError{Msg: fmt.Sprintf("this machine (%s) has no keyring copy in the encrypted repository, locally or on the remote: "+
+				"it is not a member yet, it was removed, or %s holds another key than the one a member added; a member adds this key with: engram crypt add %s %s",
+				me.Label, c.cfg.CryptIdentity, me.Recipient(), me.Label)})
+		}
+	}
+	s.scan, err = scanVault(c.vault)
+	check(err)
+	if s.idx.Head != c.head() || len(s.idx.Retry) > 0 {
+		s.mirrorIn(s.idx.Head)
+	}
+	opened = true
+	return s, unlock
 }
 
-// DrainToolWarnings returns, for read tools, deferrals that are new since
-// they were last shown and undelivered background warnings. It never writes
-// the state.
-func (c *Crypt) DrainToolWarnings() []string {
-	if !c.Enabled() {
+// addKeyring decrypts a keyring copy of this machine, adds it to the
+// keyring the session knows and returns it; nil if it cannot.
+func (s *session) addKeyring(cipher []byte) *keyring {
+	plain, err := decrypt(cipher, s.me.age)
+	if err != nil {
 		return nil
 	}
-	c.vaultLock.Lock()
-	defer c.vaultLock.Unlock()
-	var standing, bg []string
-	if st, err := loadState(c.dir); err == nil {
-		standing = deferredList(st.Deferred)
-		bg = appendUnique(bg, st.PendingWarnings...)
+	_, kr, err := unpackMember(plain)
+	if err != nil {
+		return nil
 	}
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	bg = appendUnique(bg, c.pendingWarnings...)
-	c.pendingWarnings = nil
-	var out []string
-	for _, w := range standing {
-		if !slices.Contains(c.shownStanding, w) {
-			out = append(out, w)
-		}
+	if s.kr == nil {
+		s.kr = &keyring{nameKey: kr.nameKey}
 	}
-	c.shownStanding = standing
-	if c.shownPending == nil {
-		c.shownPending = map[string]bool{}
-	}
-	for _, w := range bg {
-		if !c.shownPending[w] {
-			out = appendUnique(out, w)
-			c.shownPending[w] = true
-		}
-	}
-	return out
+	s.kr.union(kr)
+	return kr
 }
 
-// vaultMergeInProgress names a git operation a person has under way when
-// the vault is itself a git repository. engram never interferes with it.
-func (c *Crypt) vaultMergeInProgress() string {
-	dotGit := filepath.Join(c.vault, ".git")
-	if !fsutil.Exists(dotGit) {
-		return ""
+// commit stages the work tree and commits it when anything changed.
+func (s *session) commit() {
+	s.c.must("add", "-A", ".")
+	if _, err := s.c.git("diff", "--cached", "--quiet"); err != nil {
+		s.c.must("commit", "-q", "--no-verify", "-m", "sync")
 	}
-	gitDir := dotGit
-	if fsutil.IsFile(dotGit) {
-		b, err := os.ReadFile(dotGit)
-		if err != nil {
-			return ""
-		}
-		d, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
-		if !ok {
-			return ""
-		}
-		if !filepath.IsAbs(d) {
-			d = filepath.Join(c.vault, d)
-		}
-		gitDir = d
-	}
-	for _, name := range []string{"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"} {
-		if fsutil.Exists(filepath.Join(gitDir, name)) {
-			return name
-		}
-	}
-	return ""
 }
 
-// Syncer interface --------------------------------------------------------------
+// run is one sync: mirror out, fetch and merge, mirror in, refresh the
+// keyring files, mirror out what the merge produced, push; all again when
+// the push is rejected. admin, if set, changes the members after the first
+// merge, so it works on the latest state.
+func (c *Crypt) run(admin func(*session)) (res vaultsync.Result, err error) {
+	defer func() {
+		c.mu.Lock()
+		if c.warnings = slices.Clone(res.Warnings); err != nil {
+			c.warnings = append(c.warnings, "encrypted sync: "+Redact(err.Error()))
+		} else {
+			c.lastSync = stamp()
+		}
+		c.mu.Unlock()
+	}()
+	defer catch(&err)
+	s, unlock := c.open(&res)
+	defer unlock()
+	for attempt := 1; ; attempt++ {
+		if !c.cfg.ReadOnly {
+			s.mirrorOut()
+		}
+		c.step("mirror-out")
+		m0, remote := c.head(), c.fetch()
+		if remote != "" {
+			s.merge(remote)
+		}
+		c.step("merge")
+		s.mirrorIn(m0)
+		c.step("mirror-in")
+		if c.cfg.ReadOnly {
+			return res, nil
+		}
+		s.refresh(false)
+		if admin != nil {
+			admin(s)
+			s.commit()
+			admin = nil
+		}
+		s.mirrorOut()
+		if c.head() == remote {
+			return res, nil
+		}
+		c.step("push")
+		if _, err := c.git("push", "-q", c.cfg.GitRemote, "HEAD:refs/heads/"+c.branch); err == nil {
+			res.Pushed = true
+			return res, nil
+		} else if attempt == 3 {
+			return res, fmt.Errorf("push rejected three times, will retry on the next sync: %v", err)
+		}
+	}
+}
 
-func (c *Crypt) report(res *vaultsync.Result, err error, push bool) {
-	if err == nil {
+// merge merges the fetched remote head. For objects, a change beats a
+// deletion; when both sides changed a note, the remote version stays and
+// the local one goes into the vault as a conflict copy, unless the texts
+// are equal. For keyring files, a deletion wins (removal wins); refresh
+// joins two changes into one keyring.
+func (s *session) merge(remote string) {
+	c := s.c
+	if _, err := c.git("merge-base", "--is-ancestor", remote, "HEAD"); err == nil {
 		return
 	}
-	msg := "encrypted sync: " + redact(err.Error())
-	if push {
-		c.setPush(msg)
-	}
-	res.Warnings = append(res.Warnings, msg)
-}
-
-// Pull takes the vault lock and pulls. Background pulls keep their warnings
-// for the next tool response.
-func (c *Crypt) Pull(reason string) vaultsync.Result {
-	if !c.Enabled() {
-		return vaultsync.Result{}
-	}
-	c.vaultLock.Lock()
-	defer c.vaultLock.Unlock()
-	res, err := c.run(reason, opts{})
-	c.report(&res, err, false)
-	if reason == "startup" || reason == "periodic" {
-		c.recordBackgroundWarnings(res.Warnings)
-	}
-	return res
-}
-
-// PullLocked merges remote changes into the vault. The caller holds the vault lock.
-func (c *Crypt) PullLocked(reason string) vaultsync.Result {
-	if !c.Enabled() {
-		return vaultsync.Result{}
-	}
-	res, err := c.run(reason, opts{})
-	c.report(&res, err, false)
-	c.attachWarnings(&res)
-	return res
-}
-
-// CommitAndPushLocked publishes everything the vault has that the remote
-// does not. The paths and the message are not used: every pending change
-// is encrypted, and a descriptive message would name the note.
-func (c *Crypt) CommitAndPushLocked(paths []string, message string) vaultsync.Result {
-	var res vaultsync.Result
-	if !c.Enabled() || c.cfg.ReadOnly {
-		return res
-	}
-	res, err := c.run("write", opts{push: true})
-	if err != nil && !res.Pushed {
-		err = fmt.Errorf("write saved in the vault but not synced: %w", err)
-	}
-	c.report(&res, err, true)
-	c.attachWarnings(&res)
-	return res
-}
-
-// PushPending publishes pending local changes, such as hand edits, merges
-// made by a background pull, or writes whose push failed.
-func (c *Crypt) PushPending() (bool, string) {
-	if !c.Enabled() || c.cfg.ReadOnly {
-		return false, ""
-	}
-	c.vaultLock.Lock()
-	defer c.vaultLock.Unlock()
-	res, err := c.run("pending", opts{push: true})
-	c.report(&res, err, true)
-	c.recordBackgroundWarnings(res.Warnings)
+	// Stop before merging a removal of this machine, so a later re-add
+	// merges cleanly. The remote's copy may hold a newer identity.
+	cipher, err := c.git("cat-file", "blob", remote+":"+memberPath(s.me.Recipient()))
 	if err != nil {
-		return res.Pushed, redact(err.Error())
+		check(&NotMemberError{Msg: fmt.Sprintf("this machine (%s) was removed from the vault: the remote holds no keyring copy for it. "+
+			"Its files stay in the vault and nothing more is synced until a member adds it back with: engram crypt add %s %s",
+			s.me.Label, s.me.Recipient(), s.me.Label)})
 	}
-	return res.Pushed, ""
+	mine := s.kr.newest().Recipient().String()
+	if kr := s.addKeyring([]byte(cipher)); kr == nil || kr.newest().Recipient().String() != mine {
+		s.mixed = true
+	}
+	check(os.WriteFile(c.markerPath(), []byte(remote+"\n"), 0o600))
+	if _, err := c.git("merge", "-q", "--no-verify", "-m", "sync", remote); err != nil {
+		unmerged := c.must("ls-files", "-u", "-z")
+		if unmerged == "" {
+			c.git("merge", "--abort")
+			check(err)
+		}
+		s.resolve(unmerged)
+		c.step("resolved")
+		c.must("commit", "-q", "--no-verify", "-m", "sync")
+	}
+	os.Remove(c.markerPath())
+	cipher2, _ := os.ReadFile(c.dir + "/" + memberPath(s.me.Recipient()))
+	s.addKeyring(cipher2)
 }
 
-func (c *Crypt) pullLoop(stop, done chan struct{}) {
-	defer close(done)
-	interval := time.Duration(c.cfg.GitPullInterval * float64(time.Second))
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-timer.C:
+func (s *session) resolve(unmerged string) {
+	stages := map[string][4]string{}
+	for _, rec := range strings.Split(strings.TrimSuffix(unmerged, "\x00"), "\x00") {
+		meta, p, _ := strings.Cut(rec, "\t")
+		f := strings.Fields(meta)
+		st := stages[p]
+		st[f[2][0]-'0'] = f[1]
+		stages[p] = st
+	}
+	for p, st := range stages {
+		keep := "--theirs"
+		if !strings.HasPrefix(p, "keys/") {
+			keep = s.pick(p, st[1], st[2], st[3])
+		} else if st[2] == "" || st[3] == "" {
+			keep = "rm" // a removal wins; refresh joins two changed keyrings
 		}
-		func() {
+		if keep == "rm" {
+			s.c.must("rm", "-q", "-f", "--", p)
+		} else {
+			s.c.must("checkout", keep, "--", p)
+			s.c.must("add", "--", p)
+		}
+	}
+}
+
+// pick decides an object changed on both sides, or changed on one and
+// deleted on the other, against the base. A side whose text equals the
+// base did not change it (a re-encryption is no change) and a change
+// beats a deletion. When both changed the text, the remote version stays
+// and the local one becomes a conflict copy.
+func (s *session) pick(obj, base, ours, theirs string) string {
+	open := func(sha string) (string, []byte, bool) {
+		if sha == "" {
+			return "", nil, false
+		}
+		cipher, _ := s.c.git("cat-file", "blob", sha)
+		p, text, err := s.openObject(obj, []byte(cipher))
+		return p, text, err == nil
+	}
+	_, b, bok := open(base)
+	p, o, ook := open(ours)
+	_, t, tok := open(theirs)
+	switch {
+	case ours == "" || theirs == "":
+		if bok && (ook && bytes.Equal(o, b) || tok && bytes.Equal(t, b)) {
+			return "rm"
+		} else if theirs == "" {
+			return "--ours"
+		}
+	case bok && tok && bytes.Equal(t, b):
+		return "--ours"
+	case !ook:
+		s.warn("conflict on %s: the local version cannot be read; it stays in the history", obj)
+	case !(tok && bytes.Equal(o, t)) && !(bok && bytes.Equal(o, b)):
+		s.conflictCopy(p, o)
+	}
+	return "--theirs"
+}
+
+func (s *session) conflictCopy(p string, content []byte) {
+	cp, err := gitsync.WriteConflictCopy(s.c.vault, s.diskPath(p), content)
+	if err != nil {
+		s.warn("conflict on %s: the other version could not be saved (%v); `engram crypt log` finds it", p, err)
+		return
+	}
+	s.res.Conflicts = append(s.res.Conflicts, vaultsync.ConflictRecord{Path: p, ConflictCopy: cp, At: stamp()})
+	s.warn("encrypted sync conflict on %s; kept the remote version and saved the other as %s", p, cp)
+	s.res.Changed = true
+}
+
+// openObject decrypts an object and checks that its name is the HMAC of
+// the path inside it.
+func (s *session) openObject(obj string, cipher []byte) (string, []byte, error) {
+	plain, err := decrypt(cipher, s.kr.identities()...)
+	if err != nil {
+		return "", nil, err
+	}
+	p, content, err := unpackObject(plain)
+	if err == nil && s.kr.objectPath(p) != obj {
+		err = fmt.Errorf("its name does not match the path %q inside it", p)
+	}
+	return p, content, err
+}
+
+// Syncer interface ---------------------------------------------------------
+
+// sync runs a sync for the server, which holds the vault lock, and turns an
+// error into a warning.
+func (c *Crypt) sync() vaultsync.Result {
+	res, err := c.run(nil)
+	if err != nil {
+		res.Warnings = append(res.Warnings, "encrypted sync: "+Redact(err.Error()))
+	}
+	if res.Changed && c.onChanged != nil {
+		c.onChanged()
+	}
+	return res
+}
+
+// Pull takes the vault lock and syncs.
+func (c *Crypt) Pull(string) vaultsync.Result {
+	if !c.Enabled() {
+		return vaultsync.Result{}
+	}
+	c.vaultLock.Lock()
+	defer c.vaultLock.Unlock()
+	return c.sync()
+}
+
+// PullLocked syncs before a write; the caller holds the vault lock.
+func (c *Crypt) PullLocked(string) vaultsync.Result { return c.sync() }
+
+// CommitAndPushLocked syncs after a write; the caller holds the vault lock.
+func (c *Crypt) CommitAndPushLocked([]string, string) vaultsync.Result { return c.sync() }
+
+// PushPending does nothing: every sync pushes what is pending.
+func (c *Crypt) PushPending() (bool, string) { return false, "" }
+
+// Start begins background syncing when an interval is set.
+func (c *Crypt) Start() {
+	if c.Enabled() && c.cfg.GitPullInterval > 0 {
+		c.loop.Start(time.Duration(c.cfg.GitPullInterval*float64(time.Second)), func() {
 			defer func() {
 				if r := recover(); r != nil {
-					c.setPull(fmt.Sprintf("periodic sync failed: %v", r))
+					c.mu.Lock()
+					c.warnings = []string{fmt.Sprintf("encrypted sync: periodic sync failed: %v", r)}
+					c.mu.Unlock()
 				}
 			}()
-			if c.cfg.ReadOnly {
-				c.Pull("periodic")
-			} else {
-				c.PushPending()
-			}
-		}()
-		timer.Reset(interval)
+			c.Pull("periodic")
+		})
 	}
 }
 
-// Start begins periodic background syncing when an interval is set.
-func (c *Crypt) Start() {
-	if !c.Enabled() || c.cfg.GitPullInterval <= 0 {
-		return
-	}
-	c.loopMu.Lock()
-	defer c.loopMu.Unlock()
-	if c.stop != nil {
-		return
-	}
-	c.stop = make(chan struct{})
-	c.done = make(chan struct{})
-	go c.pullLoop(c.stop, c.done)
-}
+// Stop ends background syncing, waiting up to two seconds for a sync.
+func (c *Crypt) Stop() { c.loop.Stop() }
 
-// Stop ends periodic syncing, waiting up to two seconds for a sync in
-// progress. A sync cut short by the process exiting is repaired by the next
-// one.
-func (c *Crypt) Stop() {
-	c.loopMu.Lock()
-	stop, done := c.stop, c.done
-	c.stop, c.done = nil, nil
-	c.loopMu.Unlock()
-	if stop == nil {
-		return
-	}
-	close(stop)
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-	}
-}
-
-// Status ------------------------------------------------------------------------
-
-// Status is a snapshot of the encrypted vault for doctor and the CLI.
-type Status struct {
-	Initialised bool
-	StateErr    error
-	RemoteURL   string
-	Branch      string
-	Base        string
-	Objects     int
-	// Stale counts objects not encrypted to exactly the current members.
-	Stale     int
-	Pending   int
-	Me        *Member
-	KeyErr    error
-	Members   []Member
-	Deferred  map[string]Deferral
-	Warnings  []string
-	Conflicts []vaultsync.ConflictRecord
-	ScanWarns []string
-}
-
-// StatusLocked reads the local state without touching the remote. The
-// caller holds the vault lock.
-func (c *Crypt) StatusLocked() Status {
-	s := Status{RemoteURL: c.repo.remoteURL(), Branch: c.repo.branch}
-	if id, err := c.identity(); err != nil {
-		s.KeyErr = err
-	} else {
-		m := id.Member()
-		s.Me = &m
-	}
-	st, err := loadState(c.dir)
-	if err != nil {
-		if stateExists(c.dir) || s.RemoteURL != "" {
-			s.StateErr = err
-		}
-		return s
-	}
-	s.Initialised = true
-	s.Base, s.Objects, s.Deferred = st.Base, len(st.Entries), st.Deferred
-	s.Members = st.members()
-	digest := setDigest(s.Members)
-	for _, e := range st.Entries {
-		if e.To != digest {
-			s.Stale++
-		}
-	}
-	s.Warnings = slices.Clone(st.PendingWarnings)
-	s.Conflicts = slices.Clone(st.Conflicts)
-	if sr, err := scanVault(c.vault); err == nil {
-		s.Pending = c.pendingCount(st, sr) + len(sr.twins)
-		s.ScanWarns = sr.warnings
-		for _, tw := range sr.twins {
-			s.ScanWarns = append(s.ScanWarns, tw.warning())
-		}
-	}
-	return s
-}
-
-// pendingCount is how many vault files differ from what the remote has.
-func (c *Crypt) pendingCount(st *State, sr scanResult) int {
-	v := localView(st.vaultBase(), sr, c.vault, c.caseInsensitive())
-	n := len(v.newFiles)
-	for oid, b := range st.Entries {
-		if _, deferred := st.Deferred[oid]; deferred || v.unscanned[oid] != "" {
-			continue
-		}
-		if l := v.local[oid]; l == nil || l.path != b.Path || l.hash != b.SHA256 {
-			n++
-		}
-	}
-	return n
-}
-
-// DoctorLines reports encrypted sync health; with fix it syncs first, which
-// pulls, retries deferred files, re-encrypts objects that are not encrypted
-// to exactly the current members and publishes pending changes.
+// DoctorLines reports the encryption state, the files waiting to be
+// mirrored out, the members, and the last sync's warnings and error, such
+// as files it skipped. With fix it syncs first.
 func (c *Crypt) DoctorLines(fix bool) []string {
 	if !c.Enabled() {
-		return []string{"git sync: disabled"}
+		return []string{"crypt sync: disabled"}
 	}
-	var lines []string
 	if fix {
-		c.vaultLock.Lock()
-		res, err := c.run("doctor", opts{push: !c.cfg.ReadOnly})
-		c.report(&res, err, true)
-		c.vaultLock.Unlock()
-		if res.Changed {
-			lines = append(lines, "crypt sync: pulled remote changes")
-		}
-		if res.Pushed {
-			lines = append(lines, "crypt sync: pushed pending local changes")
-		}
-		for _, w := range res.Warnings {
-			lines = append(lines, "WARNING: "+w)
-		}
+		c.Pull("doctor")
 	}
-	c.vaultLock.Lock()
-	s := c.StatusLocked()
-	merge := c.vaultMergeInProgress()
-	c.vaultLock.Unlock()
-
-	mode := "read-write"
-	if c.cfg.ReadOnly {
-		mode = "read-only, pull only"
+	lines := []string{fmt.Sprintf("crypt sync: enabled, repository=%s, branch=%s, pull_interval=%gs", c.dir, c.branch, c.cfg.GitPullInterval)}
+	if sr, err := scanVault(c.vault); err == nil && fsutil.Exists(c.gitDir()) {
+		changed, gone := c.loadIndex().pending(sr)
+		lines = append(lines, fmt.Sprintf("crypt sync: %d file(s) waiting to be mirrored out", len(changed)+len(gone)))
 	}
-	lines = append(lines, fmt.Sprintf("crypt sync: enabled (%s), remote=%s, branch=%s, dir=%s, pull_interval=%ss",
-		mode, orNone(redact(s.RemoteURL)), s.Branch, c.dir, textutil.G6(c.cfg.GitPullInterval)))
-	if s.KeyErr != nil {
-		lines = append(lines, "crypt sync: WARNING: "+s.KeyErr.Error()+"; nothing is synced, and nothing ever falls back to plaintext")
+	if ms, err := c.Members(); err != nil {
+		lines = append(lines, "WARNING: crypt sync cannot run: "+Redact(err.Error()))
 	} else {
-		lines = append(lines, fmt.Sprintf("crypt sync identity: %s %s (%s)", s.Me.Label, s.Me.Recipient, c.cfg.CryptIdentity))
-	}
-	if !s.Initialised {
-		if s.StateErr != nil {
-			lines = append(lines, "crypt sync: WARNING: "+stateLost(s.StateErr, s.RemoteURL).Error())
-		} else {
-			lines = append(lines, "crypt sync: WARNING: no encrypted vault here yet; run `engram crypt init` or `engram crypt join`")
+		names := make([]string, len(ms))
+		for i, m := range ms {
+			names[i] = m.Label
 		}
-		return lines
+		lines = append(lines, fmt.Sprintf("crypt sync members (%d): %s", len(ms), strings.Join(names, ", ")))
 	}
-	lines = append(lines, fmt.Sprintf("crypt sync state: base=%s, objects=%d, pending local changes=%d, deferred=%d",
-		orNone(short(s.Base)), s.Objects, s.Pending, len(s.Deferred)))
-	if s.Stale > 0 {
-		lines = append(lines, fmt.Sprintf("WARNING: %d objects are not encrypted to exactly the current members; the next sync re-encrypts them (memory_doctor with fix=true does it now)", s.Stale))
-	} else {
-		lines = append(lines, "crypt sync encryption: every object and the members file are encrypted to exactly the current members")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastSync != "" {
+		lines = append(lines, "crypt sync: last successful sync at "+c.lastSync)
 	}
-	lines = append(lines, fmt.Sprintf("crypt sync members (%d):", len(s.Members)))
-	for _, m := range sortMembers(s.Members) {
-		tag := ""
-		if s.Me != nil && m.Recipient == s.Me.Recipient {
-			tag = " (this machine)"
-		}
-		lines = append(lines, fmt.Sprintf("  %s %s%s", m.Label, m.Recipient, tag))
-	}
-	if s.Me != nil && len(s.Members) > 0 {
-		if _, ok := findMember(s.Members, s.Me.Recipient); !ok {
-			lines = append(lines, "WARNING: this machine's key is not a member of the vault; writes stay local")
-		}
-	}
-	if merge != "" {
-		lines = append(lines, "WARNING: a git merge that engram did not start is in progress in the vault ("+merge+"); encrypted sync is paused")
-	}
-	for _, w := range s.ScanWarns {
+	for _, w := range c.warnings {
 		lines = append(lines, "WARNING: "+w)
-	}
-	for _, w := range deferredList(s.Deferred) {
-		lines = append(lines, "WARNING: "+w)
-	}
-	c.stateMu.Lock()
-	defer c.stateMu.Unlock()
-	pull, push := "not run yet", "not run yet"
-	switch {
-	case c.lastPullError != "":
-		pull = "WARNING: " + c.lastPullError
-	case c.lastPullAt != "":
-		pull = "ok (" + c.lastPullAt + ")"
-	}
-	switch {
-	case c.lastPushError != "":
-		push = "WARNING: " + c.lastPushError
-	case c.lastPushAt != "":
-		push = "ok (" + c.lastPushAt + ")"
-	}
-	lines = append(lines, fmt.Sprintf("crypt sync status: pull=%s; push=%s", pull, push))
-	for _, w := range appendUnique(slices.Clone(s.Warnings), c.pendingWarnings...) {
-		lines = append(lines, "WARNING: "+w)
-	}
-	for _, rec := range s.Conflicts {
-		lines = append(lines, fmt.Sprintf("WARNING: unresolved conflict copy from %s: %s -> %s (review and merge manually)",
-			rec.At, rec.Path, rec.ConflictCopy))
 	}
 	return lines
 }
-
-func orNone(s string) string {
-	if s == "" {
-		return "none"
-	}
-	return s
-}
-
-var _ vaultsync.Syncer = (*Crypt)(nil)

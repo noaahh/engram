@@ -160,26 +160,11 @@ func (s *Server) StaleCodeWarning() string {
 		"restart the server to load the updated binary.", s.Config.ServerName)
 }
 
-type toolWarningSyncer interface {
-	DrainToolWarnings() []string
-}
-
 func (s *Server) freshPrefix() string {
-	var parts []string
 	if note := s.StaleCodeWarning(); note != "" {
-		parts = append(parts, note)
+		return note + "\n"
 	}
-	if s.Sync != nil && s.Sync.Enabled() {
-		if ws, ok := s.Sync.(toolWarningSyncer); ok {
-			for _, w := range ws.DrainToolWarnings() {
-				parts = append(parts, "WARNING: "+w)
-			}
-		}
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return strings.Join(parts, "\n") + "\n"
+	return ""
 }
 
 func sha256Hex(b []byte) string {

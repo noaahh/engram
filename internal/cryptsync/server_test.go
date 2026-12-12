@@ -110,7 +110,7 @@ func TestServerToolsSyncThroughTheEncryptedRemote(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc, _ := srvA.MemoryDoctor(false)
-	for _, want := range []string{"crypt sync: enabled", "crypt sync members (2", "pending local changes=0"} {
+	for _, want := range []string{"crypt sync: enabled", "crypt sync members (2): alice, bob", "0 file(s) waiting to be mirrored out", "last successful sync"} {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("%q not in\n%s", want, doc)
 		}
@@ -124,9 +124,12 @@ func TestServerToolsSyncThroughTheEncryptedRemote(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.vault, "Notes", "Second.md")); err != nil {
 		t.Fatal("the write was lost")
 	}
+	if doc, _ = srvA.MemoryDoctor(false); !strings.Contains(doc, "1 file(s) waiting") || !strings.Contains(doc, "chmod 600") {
+		t.Fatal(doc)
+	}
 	os.Chmod(a.key, 0o600)
 	doc, _ = srvA.MemoryDoctor(true)
-	if !strings.Contains(doc, "pushed pending local changes") {
+	if !strings.Contains(doc, "0 file(s) waiting") || !strings.Contains(doc, "last successful sync") {
 		t.Fatal(doc)
 	}
 	srvB.Stop()

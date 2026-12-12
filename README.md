@@ -59,7 +59,7 @@ Every write is committed and pushed, and engram pulls before writes and on an in
 
 ## Keep it encrypted on the host
 
-With `ENGRAM_CRYPT_SYNC=1` the remote holds only [age](https://age-encryption.org)-encrypted objects under random names. Whoever can read the repository without a member key sees no note text, file names or folders. Each machine still has a plain, readable vault.
+With `ENGRAM_CRYPT_SYNC=1` the remote holds only [age](https://age-encryption.org)-encrypted files under keyed-hash names. Whoever can read the repository without a member key sees no note text, file names or folders. Each machine still has a plain, readable vault.
 
 ```sh
 engram crypt keygen --label alice-laptop                 # once per machine; prints the add command

@@ -1,373 +1,250 @@
 package cryptsync
 
 import (
-	"os"
-	"path/filepath"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
 
-// inject commits objects on top of the remote head, encrypted to the
-// given members and naming digest as their set, the way a member's
-// machine would.
-func (tm *team) inject(t *testing.T, objs map[string][2]string, to []Member, digest string) string {
-	t.Helper()
-	r := &repo{dir: tm.bare, remote: "origin", branch: "main"}
-	head := strings.TrimSpace(tm.head())
-	entries, err := r.lsTree(head)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := map[string]string{}
-	for _, e := range entries {
-		files[e.path] = e.oid
-	}
-	rs, err := recipientsOf(to)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for id, o := range objs {
-		ct, err := encrypt(packEnvelope(id, o[0], digest, []byte(o[1])), rs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		oids, err := r.writeBlobs([][]byte{ct})
-		if err != nil {
-			t.Fatal(err)
-		}
-		files[objectPath(id)] = oids[0]
-	}
-	tree, err := r.writeTree(files)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commit, err := r.commitTree(tree, head)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tm.rollback(commit)
-	return commit
-}
-
-func members(t *testing.T, ms ...*machine) []Member {
-	var out []Member
-	for _, m := range ms {
-		out = append(out, m.member(t))
-	}
-	return out
-}
-
-// A host that moves the branch back only loses commits; the next publish
-// of a machine that has them puts their changes back.
-func TestRemoteMovedBackIsPutBackByTheNextPublish(t *testing.T) {
+// Creates, edits, deletes and renames reach every machine, and the
+// decrypted remote equals the vaults.
+func TestChangesPropagateToEveryMachine(t *testing.T) {
 	t.Parallel()
 	tm := newTeam(t)
-	alice, bob := tm.pair()
-	old := strings.TrimSpace(tm.head())
-	alice.write("Notes/Lost.md", note("from alice"))
-	alice.sync(t)
-	bob.sync(t)
-	tm.rollback(old)
+	a := tm.founder("a", map[string]string{"Hello.md": "hello\n", "Notes/Plan.md": "plan\n", "Attachments/pic.png": "\x89PNG"})
+	b := tm.join(a, "b")
+	c := tm.join(a, "c")
+	b.sync(t)
+	for _, m := range []*machine{b, c} {
+		sameFiles(t, m.name, a.files(t), m.files(t))
+	}
 
-	// bob publishes on the old head; his vault still has alice's note, and
-	// a remote that moved back is not a deletion.
-	bob.write("Notes/Bob.md", note("from bob"))
-	res := bob.sync(t)
-	if !anyContains(res.Warnings, "behind this machine's last sync") {
-		t.Fatalf("no warning: %+v", res)
-	}
-	if got := tm.decryptHead(t, bob)["Notes/Lost.md"]; got != note("from alice") {
-		t.Fatalf("the change the host dropped was not put back: %q", got)
-	}
-	alice.sync(t)
-	sameFiles(t, alice, bob)
-	if len(conflictCopies(alice.files())) != 0 {
-		t.Fatalf("conflict copies:\n%s", dump(alice.files()))
-	}
-}
-
-// Two machines that published on different branches of the history merge
-// from their last common commit: edits and deletions on both sides count.
-func TestRewrittenHistoryMergesFromTheCommonCommit(t *testing.T) {
-	t.Parallel()
-	tm := newTeam(t)
-	alice, bob := tm.pair()
-	alice.write("Notes/Gone.md", note("to delete"))
-	alice.write("Notes/Edit.md", note("v1"))
-	alice.sync(t)
-	bob.sync(t)
-	common := strings.TrimSpace(tm.head())
-
-	bob.remove("Notes/Gone.md")
-	bob.write("Notes/Bob.md", note("bob"))
-	bob.sync(t)
-	tm.rollback(common)
-	alice.write("Notes/Edit.md", note("v2"))
-	alice.sync(t)
-
-	res := bob.sync(t)
-	if !anyContains(res.Warnings, "went different ways") {
-		t.Fatalf("no warning: %+v", res)
-	}
-	alice.sync(t)
-	sameFiles(t, alice, bob)
-	f := alice.files()
-	if _, ok := f["Notes/Gone.md"]; ok || f["Notes/Edit.md"] != note("v2") || f["Notes/Bob.md"] != note("bob") {
-		t.Fatalf("merge from the common commit went wrong:\n%s", dump(f))
-	}
-	if len(conflictCopies(f)) != 0 {
-		t.Fatalf("conflict copies:\n%s", dump(f))
-	}
-}
-
-// A remote history that shares no commit with this machine's merges two
-// ways: nothing is deleted, differing files become conflict copies, and
-// files only this vault holds are published again.
-func TestReplacedHistoryMergesWithoutDeleting(t *testing.T) {
-	t.Parallel()
-	tm := newTeam(t)
-	alice, bob := tm.pair()
-	alice.write("Notes/Both.md", note("same"))
-	alice.write("Notes/Differs.md", note("v1"))
-	alice.sync(t)
-	bob.sync(t)
-
-	// A new history with the same members: alice's tree minus one file,
-	// with one file changed, as one parentless commit.
-	r := &repo{dir: tm.bare}
-	tr := tm.readHead(t, alice)
-	files := map[string]string{membersFile: tr.membersBlob}
-	keep := map[string]string{}
-	for id, e := range tr.entries {
-		if e.Path == "Notes/Both.md" || e.Path == "Notes/Shared.md" {
-			keep[id] = e.Blob
-		}
-	}
-	for id, blob := range keep {
-		files[objectPath(id)] = blob
-	}
-	rs, _ := recipientsOf(tr.members)
-	nid := newID()
-	ct, _ := encrypt(packEnvelope(nid, "Notes/Differs.md", setDigest(tr.members), []byte(note("v2 elsewhere"))), rs)
-	oids, _ := r.writeBlobs([][]byte{ct})
-	files[objectPath(nid)] = oids[0]
-	tree, err := r.writeTree(files)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commit, err := r.commitTree(tree, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tm.rollback(commit)
-
-	bob.write("Notes/BobOnly.md", note("bob"))
-	res := bob.sync(t)
-	if !anyContains(res.Warnings, "history was replaced") {
-		t.Fatalf("no warning: %+v", res)
-	}
-	f := bob.files()
-	if f["Notes/BobOnly.md"] != note("bob") || f["Notes/Both.md"] != note("same") {
-		t.Fatalf("something was lost:\n%s", dump(f))
-	}
-	var v1, v2 bool
-	for _, s := range f {
-		v1 = v1 || s == note("v1")
-		v2 = v2 || s == note("v2 elsewhere")
-	}
-	if !v1 || !v2 {
-		t.Fatalf("both versions of the differing file should be kept: %v\n%s", res.Warnings, dump(f))
-	}
-	alice.sync(t)
-	alice.sync(t)
-	bob.sync(t)
-	sameFiles(t, alice, bob)
-	tm.checkEncryptedToExactly(t, alice, bob)
-}
-
-// Membership changes made at the same time merge per key against the
-// merge base: both additions stay, the removal wins, and objects one side
-// encrypted to the old set are encrypted again to the merged set.
-func TestConcurrentMemberChangesMerge(t *testing.T) {
-	t.Parallel()
-	tm := newTeam(t)
-	alice, bob := tm.pair()
-	carol := tm.join(alice, "carol")
-	bob.sync(t)
-	common := strings.TrimSpace(tm.head())
-
-	dave := tm.newMachine("dave")
-	alice.add(t, dave)
-	alice.write("Notes/Alice.md", note("alice, encrypted to four"))
-	alice.sync(t)
-	aliceHead := strings.TrimSpace(tm.head())
-
-	// bob works on the old head: his new note is encrypted to the old set
-	// {alice, bob, carol}, and he removes carol.
-	tm.rollback(common)
-	bob.write("Notes/Bob.md", note("bob, encrypted to the old set"))
-	bob.sync(t)
-	if _, _, err := bob.c.Remove(carol.member(t).Recipient); err != nil {
-		t.Fatal(err)
-	}
-	// The host now holds bob's side, and alice merges it.
-	_ = aliceHead
-	res := alice.sync(t)
-	if !anyContains(res.Warnings, "went different ways") {
-		t.Fatalf("no warning: %+v", res)
-	}
-	tm.joinExisting(dave)
-	bob.sync(t)
-	alice.sync(t)
-	dave.sync(t)
-	sameFiles(t, alice, bob, dave)
-	if alice.read(t, "Notes/Bob.md") != note("bob, encrypted to the old set") || dave.read(t, "Notes/Alice.md") != note("alice, encrypted to four") {
-		t.Fatalf("notes missing:\n%s", dump(dave.files()))
-	}
-	tm.checkEncryptedToExactly(t, alice, bob, dave)
-	if _, err := carol.c.Sync(); err == nil || !strings.Contains(err.Error(), "removed") {
-		t.Fatalf("carol still syncs: %v", err)
-	}
-	contains(t, doctor(bob), "crypt sync members (3)", "encrypted to exactly the current members")
-}
-
-// An object that is not encrypted to exactly the current members is
-// encrypted again by the next sync of a machine that can read it; one
-// this machine cannot read waits without blocking anything.
-func TestObjectsNotEncryptedToTheCurrentSetAreRepaired(t *testing.T) {
-	t.Parallel()
-	tm := newTeam(t)
-	alice, bob := tm.pair()
-	carol := tm.join(alice, "carol")
-	bob.sync(t)
-	// Encrypted to alice only: bob cannot read it yet.
-	tm.inject(t, map[string][2]string{newID(): {"Notes/AliceOnly.md", note("for alice")}},
-		members(t, alice), setDigest(members(t, alice)))
-	bob.write("Notes/Bob.md", note("bob"))
-	res := bob.sync(t)
-	if _, ok := bob.files()["Notes/AliceOnly.md"]; ok {
-		t.Fatal("bob decrypted an object not encrypted to him")
-	}
-	if !anyContains(res.Warnings, "Notes/AliceOnly.md") && !anyContains(res.Warnings, "cannot be read") {
-		t.Logf("warnings: %v", res.Warnings)
-	}
-	if !strings.Contains(strings.Join(tm.objectPaths(t), "\n"), "o/") {
-		t.Fatal("no objects")
-	}
-	// Still encrypted to alice, bob and a removed key: alice's doctor fix
-	// repairs both.
-	tm.inject(t, map[string][2]string{newID(): {"Notes/Wide.md", note("wide")}},
-		members(t, alice, bob, carol), setDigest(members(t, alice, bob, carol)))
-	if _, _, err := alice.c.Remove(carol.member(t).Recipient); err != nil {
-		t.Fatal(err)
-	}
-	tm.inject(t, map[string][2]string{newID(): {"Notes/Stale.md", note("stale")}},
-		members(t, alice, bob, carol), setDigest(members(t, alice, bob, carol)))
-	alice.c.Pull("test")
-	contains(t, doctor(alice), "not encrypted to exactly the current members")
-	fix := strings.Join(alice.c.DoctorLines(true), "\n")
-	contains(t, fix, "encrypted to exactly the current members")
-	bob.sync(t)
-	sameFiles(t, alice, bob)
-	if bob.read(t, "Notes/AliceOnly.md") != note("for alice") || bob.read(t, "Notes/Stale.md") != note("stale") {
-		t.Fatalf("repaired objects did not reach bob:\n%s", dump(bob.files()))
-	}
-	tm.checkEncryptedToExactly(t, alice, bob)
-}
-
-func (tm *team) objectPaths(t *testing.T) []string {
-	return strings.Split(runGit(t, "", "--git-dir", tm.bare, "ls-tree", "-r", "--name-only", "main"), "\n")
-}
-
-// Two remote names that are one file on this file system (U+13A0 and
-// U+AB70 on APFS): one is written, the other waits with a warning, and a
-// local edit of the written one is never lost.
-func TestCollidingRemoteNamesKeepTheLocalEdit(t *testing.T) {
-	t.Parallel()
-	tm := newTeam(t)
-	alice, bob := tm.pair()
-	upper, lower := "C/"+string(rune(0x13A0))+".md", "C/"+string(rune(0xAB70))+".md"
-	tm.inject(t, map[string][2]string{
-		newID(): {upper, "upper from alice\n"},
-		newID(): {lower, "lower from alice\n"},
-	}, members(t, alice, bob), setDigest(members(t, alice, bob)))
-	res := bob.sync(t)
-	collide := bob.c.caseInsensitive() && len(conflictCopies(bob.files())) == 0 && len(bob.files()) < 3
-	var seen string
-	for p := range bob.files() {
-		if strings.HasPrefix(p, "C/") {
-			seen = p
-		}
-	}
-	if collide && !anyContains(res.Warnings, "not synced in this vault") {
-		t.Fatalf("no deferral warning for the colliding name: %v", res.Warnings)
-	}
-	bob.write(seen, bob.read(t, seen)+"BOB-PRECIOUS-EDIT\n")
+	a.write(t, "Notes/New.md", "new\n")
+	b.write(t, "Hello.md", "hello again\n")
+	c.write(t, "Notes/Plan.md", "plan v2\n")
 	for range 2 {
-		bob.sync(t)
+		for _, m := range []*machine{a, b, c} {
+			m.sync(t)
+		}
 	}
-	alice.sync(t)
-	if !strings.Contains(bob.read(t, seen), "BOB-PRECIOUS-EDIT") {
-		t.Fatalf("bob's edit left his vault: %v", bob.files())
+	want := map[string]string{"Hello.md": "hello again\n", "Notes/Plan.md": "plan v2\n", "Notes/New.md": "new\n", "Attachments/pic.png": "\x89PNG"}
+	for _, m := range []*machine{a, b, c} {
+		sameFiles(t, m.name, want, m.files(t))
 	}
-	found := false
-	for _, s := range tm.decryptHead(t, alice) {
-		found = found || strings.Contains(s, "BOB-PRECIOUS-EDIT")
+
+	// Delete and rename on b.
+	removeFile(t, b, "Notes/New.md")
+	renameFile(t, b, "Hello.md", "Archive/Hello.md")
+	b.sync(t)
+	a.sync(t)
+	c.sync(t)
+	want = map[string]string{"Archive/Hello.md": "hello again\n", "Notes/Plan.md": "plan v2\n", "Attachments/pic.png": "\x89PNG"}
+	for _, m := range []*machine{a, b, c} {
+		sameFiles(t, m.name, want, m.files(t))
 	}
-	if !found {
-		t.Fatal("bob's edit was not published")
+	if exists(a.path("Notes/New.md")) || exists(a.path("Hello.md")) {
+		t.Fatal("deleted files are still on a")
 	}
-	if n := len(tm.decryptHead(t, alice)); n < 3 {
-		t.Fatalf("an object was dropped from the remote: %d", n)
-	}
+	sameFiles(t, "remote", want, tm.remoteFiles(t, a.keyring(t)))
 }
 
-// Content is not identity: deleting a note and creating an unrelated one
-// with the same bytes is a deletion and a creation, so a teammate's edit
-// of the deleted note stays under its own name.
-func TestSameBytesUnderANewNameAreNotARename(t *testing.T) {
+// Both texts of a note two machines changed survive on every machine, the
+// remote version at the path and the other as a conflict copy.
+func TestConcurrentEditsOfOneNoteKeepBothTexts(t *testing.T) {
 	t.Parallel()
 	tm := newTeam(t)
-	alice, bob := tm.pair()
-	alice.write("Meetings/2026-01-05.md", "# Agenda\n- TODO\n")
-	alice.sync(t)
-	bob.sync(t)
-	alice.write("Meetings/2026-01-05.md", "# Agenda\n- TODO\n- alice: budget decision recorded here\n")
-	alice.sync(t)
-	bob.remove("Meetings/2026-01-05.md")
-	bob.write("Projects/Rocket/agenda-template.md", "# Agenda\n- TODO\n")
-	bob.sync(t)
-	alice.sync(t)
-	sameFiles(t, alice, bob)
-	f := alice.files()
-	if !strings.Contains(f["Meetings/2026-01-05.md"], "budget decision") || f["Projects/Rocket/agenda-template.md"] != "# Agenda\n- TODO\n" {
-		t.Fatalf("the edit moved:\n%s", dump(f))
+	a := tm.founder("a", map[string]string{"Plan.md": "base\n", "Other.md": "x\n"})
+	b := tm.join(a, "b")
+	a.write(t, "Plan.md", "from a\n")
+	b.write(t, "Plan.md", "from b\n")
+	b.write(t, "Other.md", "y\n") // a different note never conflicts
+	a.sync(t)
+	res := b.sync(t)
+	a.sync(t)
+	if len(res.Conflicts) != 1 || res.Conflicts[0].Path != "Plan.md" {
+		t.Fatalf("conflicts: %+v", res.Conflicts)
 	}
+	for _, m := range []*machine{a, b} {
+		f := m.files(t)
+		if f["Plan.md"] != "from a\n" || f["Other.md"] != "y\n" {
+			t.Fatalf("%s: %v", m.name, f)
+		}
+		if cc := conflictCopies(f, "Plan.md"); len(cc) != 1 || cc[0] != "from b\n" {
+			t.Fatalf("%s conflict copies: %v", m.name, cc)
+		}
+	}
+	sameFiles(t, "a and b", a.files(t), b.files(t))
 }
 
-// A file sync removes goes to the trash unless its bytes stay in the vault.
-func TestRemovedFilesGoToTheTrash(t *testing.T) {
+// An edit beats a deletion on either side, and two machines creating the
+// same note are one note when the text is equal and two texts otherwise.
+func TestEditBeatsDeleteAndSamePathCreates(t *testing.T) {
 	t.Parallel()
 	tm := newTeam(t)
-	alice, bob := tm.pair()
-	alice.write("Notes/A.md", note("a"))
-	alice.write("Notes/Dup1.md", note("dup"))
-	alice.write("Notes/Dup2.md", note("dup"))
-	alice.sync(t)
-	bob.sync(t)
-	alice.remove("Notes/A.md")
-	alice.remove("Notes/Dup1.md")
-	alice.sync(t)
-	bob.sync(t)
-	trash := filepath.Join(bob.vault, ".trash", "engram-sync")
-	var got []string
-	filepath.Walk(trash, func(p string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			got = append(got, filepath.Base(p))
+	a := tm.founder("a", map[string]string{"One.md": "1\n", "Two.md": "2\n"})
+	b := tm.join(a, "b")
+	removeFile(t, a, "One.md")
+	b.write(t, "One.md", "1 edited\n")
+	a.write(t, "Two.md", "2 edited\n")
+	removeFile(t, b, "Two.md")
+	a.write(t, "Same.md", "same\n")
+	b.write(t, "Same.md", "same\n")
+	a.write(t, "Diff.md", "a's\n")
+	b.write(t, "Diff.md", "b's\n")
+	a.sync(t)
+	b.sync(t)
+	a.sync(t)
+	for _, m := range []*machine{a, b} {
+		f := m.files(t)
+		if f["One.md"] != "1 edited\n" || f["Two.md"] != "2 edited\n" || f["Same.md"] != "same\n" {
+			t.Fatalf("%s: %v", m.name, f)
+		}
+		if len(conflictCopies(f, "Same.md")) != 0 {
+			t.Fatalf("%s: equal creates made a conflict copy", m.name)
+		}
+		if f["Diff.md"] != "a's\n" || strings.Join(conflictCopies(f, "Diff.md"), "") != "b's\n" {
+			t.Fatalf("%s: %v", m.name, f)
+		}
+	}
+	sameFiles(t, "a and b", a.files(t), b.files(t))
+}
+
+// A note edited in the vault after the mirror out and before the mirror in
+// is not overwritten; the edit goes out and the incoming version is kept.
+func TestEditDuringSyncIsNotOverwritten(t *testing.T) {
+	t.Parallel()
+	tm := newTeam(t)
+	a := tm.founder("a", map[string]string{"Note.md": "v1\n"})
+	b := tm.join(a, "b")
+	a.write(t, "Note.md", "v2 from a\n")
+	a.sync(t)
+	b.c.Hook = func(step string) error {
+		if step == "merge" {
+			b.write(t, "Note.md", "edited on b during sync\n")
 		}
 		return nil
-	})
-	if len(got) != 1 || got[0] != "A.md" {
-		t.Fatalf("trash holds %v, want only A.md", got)
+	}
+	b.sync(t)
+	b.c.Hook = nil
+	if got := b.read("Note.md"); got != "edited on b during sync\n" {
+		t.Fatalf("edit overwritten: %q", got)
+	}
+	b.sync(t)
+	a.sync(t)
+	for _, m := range []*machine{a, b} {
+		f := m.files(t)
+		if f["Note.md"] != "edited on b during sync\n" || strings.Join(conflictCopies(f, "Note.md"), "") != "v2 from a\n" {
+			t.Fatalf("%s: %v", m.name, f)
+		}
+	}
+}
+
+// An unchanged note is not encrypted again and a sync with no change makes
+// no commit.
+func TestUnchangedNotesMakeNoCommit(t *testing.T) {
+	t.Parallel()
+	tm := newTeam(t)
+	a := tm.founder("a", map[string]string{"A.md": "a\n", "B.md": "b\n"})
+	head := gitT(t, tm.bare, "rev-parse", "main")
+	blobA := gitT(t, tm.bare, "rev-parse", "main:"+a.keyring(t).objectPath("A.md"))
+	a.sync(t)
+	a.reload(false)
+	a.sync(t)
+	if gitT(t, tm.bare, "rev-parse", "main") != head {
+		t.Fatal("a sync without changes made a commit")
+	}
+	a.write(t, "B.md", "b2\n")
+	a.sync(t)
+	if gitT(t, tm.bare, "rev-parse", "main:"+a.keyring(t).objectPath("A.md")) != blobA {
+		t.Fatal("an unchanged note was encrypted again")
+	}
+}
+
+// log lists the versions of a note and show prints an overwritten one.
+func TestLogAndShowRecoverAnOverwrittenVersion(t *testing.T) {
+	t.Parallel()
+	tm := newTeam(t)
+	a := tm.founder("a", map[string]string{"Notes/Plan.md": "first version\n"})
+	a.write(t, "Notes/Plan.md", "second version\n")
+	a.sync(t)
+	removeFile(t, a, "Notes/Plan.md")
+	a.sync(t)
+	log, err := a.c.Log("Notes/Plan.md")
+	if err != nil || len(log) != 3 || !strings.HasSuffix(log[0], "deleted") || !strings.HasSuffix(log[2], "created") {
+		t.Fatalf("log: %v %v", log, err)
+	}
+	got, err := a.c.Show(strings.Fields(log[2])[0], "Notes/Plan.md")
+	if err != nil || string(got) != "first version\n" {
+		t.Fatalf("show: %q %v", got, err)
+	}
+	if _, err := a.c.Show("HEAD", "Notes/Plan.md"); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("show of a deleted note: %v", err)
+	}
+	if _, err := a.c.Show("--output=/tmp/x", "Notes/Plan.md"); err == nil {
+		t.Fatal("an option was taken as a revision")
+	}
+}
+
+// Read-only mode pulls and mirrors in but never commits or pushes.
+func TestReadOnlyPullsButNeverPushes(t *testing.T) {
+	t.Parallel()
+	tm := newTeam(t)
+	a := tm.founder("a", map[string]string{"A.md": "a\n"})
+	b := tm.join(a, "b")
+	b.reload(true)
+	a.write(t, "A.md", "a2\n")
+	a.sync(t)
+	b.write(t, "Local.md", "local only\n")
+	head := gitT(t, tm.bare, "rev-parse", "main")
+	b.sync(t)
+	if b.read("A.md") != "a2\n" || gitT(t, tm.bare, "rev-parse", "main") != head {
+		t.Fatal("read-only did not pull or did push")
+	}
+	if gitT(t, b.c.Dir(), "rev-parse", "HEAD") != head {
+		t.Fatal("read-only committed locally")
+	}
+	if _, _, err := b.c.Add(a.id(t).Recipient(), "x"); err == nil {
+		t.Fatal("read-only accepted a member change")
+	}
+	b.reload(false)
+	b.sync(t)
+	a.sync(t)
+	if a.read("Local.md") != "local only\n" {
+		t.Fatal("the read-only machine's file did not go out once writable")
+	}
+}
+
+var errStop = errors.New("stop")
+
+// When both sides change a note whose name leaves little room, the
+// conflict copy's name is shortened to fit, and `log` lists the commit of
+// the losing side of the merge, where `show` finds its text.
+func TestConflictCopyOfLongNameAndLogOfBothSides(t *testing.T) {
+	t.Parallel()
+	tm := newTeam(t)
+	long := strings.Repeat("x", 240) + ".md"
+	a := tm.founder("a", map[string]string{long: "base\n"})
+	b := tm.join(a, "b")
+	a.write(t, long, "base\nfrom a\n")
+	a.sync(t)
+	b.write(t, long, "base\nfrom b\n")
+	b.sync(t)
+	files := b.files(t)
+	if len(files) != 2 || files[long] != "base\nfrom a\n" || !strings.Contains(fmt.Sprint(files), "conflict-") || !strings.Contains(fmt.Sprint(files), "from b") {
+		t.Fatalf("conflict copy: %q", files)
+	}
+	lines, err := b.c.Log(long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, l := range lines {
+		if out, err := b.c.Show(strings.Fields(l)[0], long); err == nil && string(out) == "base\nfrom b\n" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("log %v lists no commit with b's version", lines)
 	}
 }

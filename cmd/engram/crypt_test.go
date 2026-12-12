@@ -44,7 +44,7 @@ func TestCryptCommandsWalkThroughTheMemberWorkflow(t *testing.T) {
 		t.Fatalf("init: %d %s %s", code, out, errOut)
 	}
 	bobKey := keygen(bob, "bob")
-	if _, errOut, code := cli(bob, "join", "--remote", bare); code != 1 || !strings.Contains(errOut, "not a member of the vault yet") ||
+	if _, errOut, code := cli(bob, "join", "--remote", bare); code != 1 || !strings.Contains(errOut, "not a member yet") ||
 		!strings.Contains(errOut, "engram crypt add "+bobKey[0]) {
 		t.Fatalf("stranger join: %d %s", code, errOut)
 	}
@@ -93,7 +93,7 @@ func TestCryptCommandsWalkThroughTheMemberWorkflow(t *testing.T) {
 	if _, errOut, code = cli(alice, "remove", "alice"); code != 1 || !strings.Contains(errOut, "own key") {
 		t.Fatalf("self removal: %d %s", code, errOut)
 	}
-	if _, errOut, code = cli(alice, "remove", "nobody"); code != 1 || !strings.Contains(errOut, "no member has") {
+	if _, errOut, code = cli(alice, "remove", "nobody"); code != 1 || !strings.Contains(errOut, "no member") {
 		t.Fatalf("unknown member: %d %s", code, errOut)
 	}
 	if _, errOut, code = cli(carol, "sync"); code != 1 || !strings.Contains(errOut, "removed") {
@@ -101,6 +101,17 @@ func TestCryptCommandsWalkThroughTheMemberWorkflow(t *testing.T) {
 	}
 	if out, errOut, code = cli(alice, "reencrypt"); code != 0 {
 		t.Fatalf("reencrypt: %d %s %s", code, out, errOut)
+	}
+	os.WriteFile(filepath.Join(alice["ENGRAM_VAULT"], "Hello.md"), []byte("hello v2\n"), 0o644)
+	cli(alice, "sync")
+	out, _, code = cli(alice, "log", "Hello.md")
+	revs := strings.Fields(out)
+	// The removal re-encrypted every note, which counts as a change too.
+	if code != 0 || len(revs) != 6 || revs[1] != "changed" || revs[5] != "created" {
+		t.Fatalf("log: %d %q", code, out)
+	}
+	if out, errOut, code = cli(alice, "show", revs[4], "Hello.md"); code != 0 || out != "hello\n" {
+		t.Fatalf("show: %d %q %s", code, out, errOut)
 	}
 	if out, _, code = cli(alice, "whoami"); code != 0 || !strings.Contains(out, "label: alice") || !strings.Contains(out, "age1pq1") {
 		t.Fatalf("whoami: %s", out)
@@ -120,6 +131,8 @@ func TestCryptCommandsWalkThroughTheMemberWorkflow(t *testing.T) {
 		{"members", "--remote", bare},
 		{"add", "--label", "x", bobKey[0], "bob"},
 		{"sync", "--accept", "x"},
+		{"show", "HEAD"},
+		{"log"},
 	} {
 		if _, _, code = cli(alice, cmd...); code != 2 {
 			t.Fatalf("expected exit 2 for %v, got %d", cmd, code)

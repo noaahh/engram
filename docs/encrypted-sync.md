@@ -1,122 +1,62 @@
 # Encrypted git sync
 
-Encrypted sync lets a team share an engram vault through a git host that must not read it. Each machine keeps an ordinary plaintext vault. engram keeps a second, bare git repository of age-encrypted objects in `<vault>/.engram-crypt` and syncs that one with the remote. The host stores ciphertext only: no note text, no file names and no folder structure.
-
-It is meant for a team that sets it up by agreement on a private repository. Everyone with write access to that repository is trusted. The feature keeps the notes encrypted on the host; it does not defend the team against its own members or against the host misbehaving.
-
-Turn it on with `ENGRAM_CRYPT_SYNC=1` instead of `ENGRAM_GIT_SYNC`. Plain git sync and the vault without sync behave as before.
+Encrypted sync lets a team share an engram vault through a git host that must not read it. Each machine keeps an ordinary plaintext vault. Next to it, in `<vault>/.engram-crypt` (`ENGRAM_CRYPT_DIR`), engram keeps an ordinary git repository whose files are all age-encrypted, and syncs that repository with the remote. Turn it on with `ENGRAM_CRYPT_SYNC=1` instead of `ENGRAM_GIT_SYNC`.
 
 ## Threat model
 
-It protects against anyone who can read the remote repository but holds no member key: the git host, a leaked backup or clone, a stolen read token. Such a party learns
-
-- no note contents,
-- no file or folder names, and no folder structure,
-- no member labels or keys, which are inside the encrypted members file,
-- no names, clocks or time zones from commits, which all carry the same author, date and message.
+The team sets it up by agreement on a private repository and trusts everyone who can write to it. It protects against anyone who can read the repository but holds no member key (the host, a leaked clone or backup, a stolen read token). Such a party learns no note text, no file or folder names, no member labels, and no names, clocks or time zones from commits. Keyring files are named by a hash of the member's public key, so someone who holds a candidate public key can confirm that it is a member.
 
 It does not protect against
 
-- tampering by anyone with write access to the repository, members and host alike: they can delete, replace or corrupt objects and commits, and engram merges what it finds,
-- the host moving the branch back, replacing the history or withholding commits,
-- a malicious member, who can read everything and write anything,
-- a removed member, who keeps every note and version they synced before the removal, and can decrypt the history they had access to,
-- metadata the host sees anyway: the number of objects, their padded sizes, the number of members (one age stanza per member in every object), when pushes happen, and which account pushed.
+- tampering or rollback by anyone who can write to the repository,
+- a malicious member,
+- what a removed member synced before the removal,
+- what the host sees anyway: the number of files and members, padded sizes, when pushes happen and who pushed, that an edit of one path changes the same file each time, which files change in the same commit (so a rename links the old and the new name), and that a note created again at a path it had before gets its old file name back.
 
-## Setup
+## How it works
 
-```sh
-# every machine, once; prints the command a member runs to add it
-engram crypt keygen --label alice-laptop
+The vault and the encrypted repository are kept in step by a mirror step; git does all syncing and merging on the encrypted repository.
 
-# the first machine, against an empty repository
-engram crypt init --remote git@host:team/vault-enc.git
+The note at vault path `P` is the file `o/<first two hex digits>/<HMAC-SHA256(name key, NFC(P)) in hex>`. Because a path always maps to the same file, git sees an edit, a deletion or two people creating the same note as changes to one file. A rename is a deletion and a creation. A local index (path, SHA-256 of the plaintext, object file) remembers what was last mirrored, so an unchanged note is never encrypted again and a sync that changed nothing makes no commit.
 
-# a member adds a new machine, which re-encrypts the vault to the new set
-engram crypt add age1pq1... bob-desktop
+Mirroring covers the same files the vault scanner sees: regular files whose path has no segment starting with a dot, without following symlinks. `.trash`, `.obsidian` and the encrypted repository itself are never mirrored.
 
-# the new machine joins and decrypts the vault
-engram crypt join --remote git@host:team/vault-enc.git
+A sync holds the vault lock and a file lock in the encrypted repository and runs:
 
-# then the server syncs on its own
-ENGRAM_CRYPT_SYNC=1 engram --http
-```
+1. Mirror out: encrypt every vault file whose hash differs from the index, delete the objects of indexed files that are gone, commit.
+2. Fetch and merge the remote branch (rules below). engram never leaves a merge unfinished.
+3. Mirror in: write every object that changed into the vault, atomically, and delete notes whose object went away. A vault file that changed since it was last mirrored is left as it is: for a deletion the edit wins and is published again; for an incoming change the incoming version is saved next to it as a conflict copy.
+4. Refresh keyring files that miss identities and re-encrypt what is not under the newest vault identity (see Members), mirror out what the merge produced, push without force. A rejected push starts again at step 1, up to three times.
 
-A key is a post-quantum age identity (`age1pq1...` recipients), one per person or machine, in `~/.config/engram/age-identity.txt` by default (`ENGRAM_CRYPT_IDENTITY`). There is no shared secret.
+### Merge rules
 
-`join` only needs a member to have added this machine. It prints the members it found. If the vault folder already holds files, `join` lists them and stops; run it again with `--publish-existing` to merge them with the shared vault and publish them. Nothing is deleted: a file that differs from the shared version is kept as a conflict copy.
+- Objects: git's conflicts are decided on decrypted text against the merge base. A side whose text equals the base did not change the note; a re-encryption is no change. A change beats a deletion in either direction. When both sides changed the text differently, the remote version stays at the path and the local version is written as `<stem>.conflict-<YYYYMMDD-HHMMSS><ext>` next to it in the same sync, its stem shortened so the name fits in 255 bytes. The conflict copy is an ordinary new note and is mirrored out with the merge.
+- Keyring files: a deletion on either side wins, so a removal is never undone by a concurrent change. If both sides changed a file, the remote copy is taken and step 4 rewrites it with the union of both keyrings.
+- After a merge, the keyring this machine works with is the union of every keyring file it can read. If that union holds two identities of the same generation (two members were removed at the same time on two machines), the sync rotates once more, so no removed member holds the newest identity.
+- If the two sides had different newest vault identities (one had seen a removal, the other had not), every object at the head that is not encrypted to the newest one is re-encrypted in the same sync.
+- A sync stops before merging a remote that no longer holds this machine's keyring copy, so the machine keeps its files and, once added back, merges cleanly.
 
-## Commands
+### Members
 
-| Command | What it does |
-|---|---|
-| `engram crypt keygen [--label L]` | Creates this machine's identity file (mode 0600) and prints the `add` command for a member to run |
-| `engram crypt whoami` | Prints this machine's label and key |
-| `engram crypt init --remote URL` | Creates the encrypted repository, with this machine as the only member and the vault's files as the first commit |
-| `engram crypt join --remote URL [--publish-existing]` | Joins a vault a member added this machine to |
-| `engram crypt members` | Lists the members as of the last sync |
-| `engram crypt add RECIPIENT LABEL` | Adds a member and re-encrypts every object and the members file to the new set in one commit |
-| `engram crypt remove RECIPIENT\|LABEL` | Removes a member and re-encrypts everything to the rest in one commit |
-| `engram crypt reencrypt` | Re-encrypts every object to the current members |
-| `engram crypt sync` | Pulls and pushes once |
+Every member has an age identity of its own (`engram crypt keygen`, file in `ENGRAM_CRYPT_IDENTITY`). The vault has a keyring: a 32-byte name key and the vault identities, newest first. Every member's copy of the keyring is `keys/<short fingerprint>.age`, encrypted to that member and to the newest vault identity. Objects are encrypted to the newest vault identity only.
 
-`add` prints that the new key can read every note in the vault, history included. `remove` prints that the removed person keeps everything they already synced and that their access to the repository on the host must be revoked; until it is, they can still push. A machine cannot remove its own key. With `ENGRAM_READ_ONLY` set, a machine pulls but never pushes, and `init`, `add`, `remove` and `reencrypt` refuse to run.
+- `add` writes a keyring copy for the new member. Nothing is re-encrypted.
+- `remove` deletes the member's keyring copy, puts a fresh vault identity in front, rewrites every remaining keyring copy and re-encrypts every note at the head to it, in one commit. Notes another machine writes before it sees the removal are re-encrypted by the sync that merges them. Versions in the history stay under the key they were written with. The name key stays, so object names do not change. The removed member keeps everything already synced, history included, and the old identities that decrypt it; their access to the repository on the host must be revoked separately.
+- `reencrypt` re-encrypts every object at the head that the newest identity cannot open. Normally there is none.
 
-`memory_doctor` reports the encryption state, the members, pending local changes and files that wait (deferred). With `fix=true` it runs a sync, which publishes pending changes, retries deferred files and re-encrypts objects that are not encrypted to exactly the current members.
+### File system rules
 
-## How a sync works
-
-A sync takes the vault lock and a file lock in the encrypted repository, so one process syncs a vault at a time, and then:
-
-1. It fetches the remote branch into `refs/engram/remote`.
-2. If the remote head is this machine's base (the commit it last synced) and nothing waits, there is nothing to pull.
-3. Otherwise it decrypts the remote head and merges it into the vault three ways, on decrypted content, from the common commit of the remote head and this machine's history (`git merge-base`). After criss-cross merges there can be several common commits; their merge, built the same way, is the base, as in git's recursive merge.
-4. With no common commit (the history was replaced), or when the base commit is missing locally, it merges two ways against an empty base: nothing is deleted, files that differ are kept as conflict copies, and files only this vault has are published again. The sync returns a warning that the remote history was replaced.
-5. It writes the vault, then records the remote head as its new base.
-6. It encrypts what changed in the vault, commits on top of the remote head and pushes without force. A rejected push (someone pushed meanwhile) starts again at step 1, up to three times; so does a vault file edited while the sync ran.
-
-A remote that moved backwards only lacks commits. The merge base is then the remote head itself, the vault's newer files count as this machine's changes, and the next commit puts them back.
-
-When the remote branch moved back or went another way, the next commit has two parents: the remote head and this machine's previous base. These merge commits keep the history true, so the next merge on any machine finds the right common commit and a deletion or member removal on one branch is not undone by the other. A history that shares no commit with this machine's is treated as a deliberate rewrite: the old history is not pushed back, and the commit has the remote head as its only parent.
-
-Only objects whose file changed are encrypted again, and nothing is committed when nothing changed. After any merge, every object and the members file must be encrypted to exactly the current members; objects that are not are re-encrypted in the same commit.
-
-## Merging
-
-Files merge per object, as plain git sync does per file:
-
-- a change on one side wins; the same change on both sides is one change;
-- two different edits keep the remote version at the path and the local one as `<stem>.conflict-<YYYYMMDD-HHMMSS><suffix>` next to it, shortened to the path limits when needed;
-- an edit beats a deletion in both directions;
-- a rename and an edit of the same note on two sides keep both versions, because a rename made outside engram is a deletion and a new file;
-- a file on one side and a folder of the same name on the other: the file becomes `<name>.conflict-file`;
-- two names that differ only in case, or that a case-insensitive file system holds as one file, keep both, one as a conflict copy (see [Names across file systems](#names-across-file-systems)).
-
-Files are never matched to objects by content. Two files with the same bytes are not the same note, and a match would move a teammate's edit of one into the other. A rename made in the vault is published as a deletion and a new object; renames that engram itself makes keep the object.
-
-Member lists merge per key against the same common commit: a key added on either side stays, a key removed on either side goes, so concurrent additions are united and removals win. Without a common commit, a key listed on one side only may be an addition or a removal and is treated as removed; nobody gains access by a guess, the sync names who was dropped, and a member adds them again with `engram crypt add`.
-
-## Stop conditions
-
-A sync stops, changes nothing on the remote and leaves the vault as it is in these cases only. Writes keep landing in the vault and are published by the first sync after the cause is gone.
-
-| Condition | Message and way out |
-|---|---|
-| The key is missing or unreadable | Names the file and the problem (missing, a symlink, readable by others, not an age identity); run `engram crypt keygen` or fix the file. Nothing ever falls back to plaintext. |
-| The key cannot decrypt the remote | Says which is likely: this machine is not a member yet, the identity file holds another key than the one the vault was synced with, the remote went back to before this machine was added, or this machine was removed. Each names the `engram crypt add` command a member runs. |
-| The remote cannot be reached | The git error, with credentials in URLs and token parameters removed. |
-| A git merge that engram did not start is in progress in the vault | Sync waits until it is committed or aborted. |
-| More files than the bound could not be written | See below. |
-
-A file that cannot be written in this vault (a symlinked or unwritable folder, a name this file system cannot hold or holds as another file, a local file that cannot be read) waits instead of stopping the sync. The vault keeps what it has there, the remote keeps its version, every sync tries again, and tool warnings and `memory_doctor` list it. Such a file never turns into a deletion or a rollback on the remote. Objects this machine cannot read (encrypted to other keys, or with a path the vault may not hold) also wait; they stay on the remote unchanged.
-
-If more than 64 files from the remote cannot be written, the sync stops: the files that could be written are in place, the base did not move and nothing was published. This happens most on a first sync into a vault with an obstacle such as a symlinked folder. Fix the cause and sync again; the sync continues where it stopped and does not write anything twice.
+- Two remote names that one file system holds as one file (case, Unicode normalization): the first one written stays, the other is skipped with a warning that every sync and `memory_doctor` repeat. engram probes by trying, not by guessing the file system. A skipped note is never published as a deletion.
+- A local name that is not NFC is mirrored under its NFC path and written back under the spelling the vault already has.
+- A vault file that cannot be read is skipped with a warning; its object is left alone.
+- A note that cannot be written (unwritable or symlinked folder, a file where a folder should be) is skipped with a warning and tried again on every sync; its object is left alone.
+- Objects with an invalid path, or whose name is not the HMAC of the path inside them, are skipped with a warning.
 
 ## Formats
 
-The format version is 4. There is no compatibility with earlier versions.
+The format version is 5. Nothing reads earlier versions.
 
-### Identity file
+Identity file, mode 0600, owned by the user, not a symlink:
 
 ```
 # engram identity, created 2026-05-01T10:00:00Z
@@ -125,71 +65,76 @@ The format version is 4. There is no compatibility with earlier versions.
 AGE-SECRET-KEY-PQ-1...
 ```
 
-It must be a regular file owned by the user and readable by nobody else; a symlink is refused. The label comes from the comment and is what other members see.
+All keys are post-quantum (hybrid ML-KEM-768 + X25519) age keys: recipients `age1pq1...`, identities `AGE-SECRET-KEY-PQ-1...`.
 
-### Remote tree
-
-```
-members.age      the members file
-o/3f/3fa1...     one object per vault file, under a random 32-hex-digit id
-```
-
-The id is chosen when the file is first published and kept across edits and engram's own renames, so an edit replaces one object and the tree reveals nothing about names.
-
-### Members file
-
-`members.age` is age-encrypted to every member. Its plaintext is
+Repository tree:
 
 ```
-engram-members/4
-member <recipient> <label>
-...
+keys/<hex of the first 8 bytes of SHA-256(recipient)>.age    one keyring copy per member
+o/<h[0:2]>/<h>     h = lowercase hex HMAC-SHA256(name key, UTF-8 NFC path)
 ```
 
-sorted by recipient and zero-padded like an object. Labels are 1 to 64 characters from `A-Za-z0-9._@+-`. A vault holds at most 100 members, and the file is read with a limit of 1 MiB.
+Keyring copy plaintext, encrypted to the member and to the newest vault identity: JSON, then zero padding.
 
-### Objects
-
-Each object is age-encrypted to every member. Its plaintext is a magic line, a JSON header line, the file's bytes and zero padding:
-
-```
-engram-object/4
-{"id":"3fa1...","path":"Projects/Plan.md","len":1234,"to":"9c0e..."}
-<file bytes><zero padding>
+```json
+{"format":"engram-keyring/5","recipient":"age1pq1...","label":"alice-laptop",
+ "name_key":"<32 bytes, standard base64>","keys":[{"gen":2,"identity":"AGE-SECRET-KEY-PQ-1..."},{"gen":1,"identity":"..."}]}
 ```
 
-`id` must match the object's tree path. `path` is the vault path in NFC, checked on every read. `to` names the member set the object is encrypted to: the first 32 hex digits of the SHA-256 of `engram-members/4\n` followed by each recipient and a newline, in sorted order. A machine compares it with the current set to find objects to re-encrypt without trying keys it does not have.
+A new vault identity gets `gen` = number of identities before it + 1. Keys are ordered by `gen` descending, then by recipient string; the first is the newest. A keyring whose first `gen` is lower than its number of keys must rotate. Labels are 1 to 64 characters of `A-Za-z0-9._@+-`.
 
-The padding rounds the plaintext up to whole KiB up to 64 KiB (at least 1 KiB) and to Padme above, which leaks O(log log n) bits of the length. Files over 64 MiB are not synced.
+Object plaintext, encrypted to the newest vault identity:
 
-Vault paths stay inside the vault: no absolute paths, no `.` or `..` segments, no segment starting with a dot (so nothing reaches `.git`, `.engram-crypt`, `.trash` or `.obsidian`), no names that HFS+ or NTFS would read as a dot name or as `.git` (invisible code points HFS+ ignores, `GIT~1`), no control characters, at most 720 bytes and 255 per segment. Writes never go through a symlink. `AGENTS.md` syncs like any other file.
+```
+engram-object/5\n<NFC path>\n<content length in decimal>\n<content><zero padding>
+```
 
-### Commits
+Padding rounds the plaintext up to whole KiB up to 64 KiB (at least 1 KiB) and to Padme above: with `e = floor(log2 n)` and `s = floor(log2 e) + 1`, round `n` up to a multiple of `2^(e-s)`. Files over 64 MiB are not synced.
 
-Every commit has the message `sync`, author and committer `engram <engram@invalid>` and the date `946684800 +0000`. Commits and pushes are never signed. The encrypted repository is created with `commit.gpgSign`, `tag.gpgSign` and `push.gpgSign` off, hooks pointed at `/dev/null`, no commit template, and automatic gc and its pruning off; its hash algorithm is checked to be SHA-1. Otherwise git runs with the user's configuration, as plain git sync does. Data read from the remote is size-bounded, and nothing taken from the remote is passed to git as an argument except object ids that were checked to be hex.
+Paths are relative and NFC. They hold no NUL, backslash or control characters, and no segment that is empty, made only of dots and spaces, longer than 255 bytes, starting with a dot (also after dropping code points HFS+ ignores), or reading as `git~N` once trailing dots and spaces are dropped.
 
-### Local state
+Commits: author and committer `engram <engram@invalid>`, date `946684800 +0000`, message `sync`, never signed, hooks off. The repository config sets these too, points `core.excludesFile` and `core.attributesFile` at the null device and turns off `core.autocrlf`, `core.safecrlf`, `core.fsmonitor` and `core.sparseCheckout`, so global git settings cannot keep files out of a commit or change their bytes. `.git/info/attributes` holds `* -text -diff -merge -filter -ident`, so git never merges or converts ciphertext. Local git commands time out after a minute, fetch and push after an hour.
 
-`<vault>/.engram-crypt/engram-state.json` never leaves the machine and is replaced atomically. It holds the base commit, the decrypted entries of the tree the next publish starts from (id, path, SHA-256, blob, member-set digest), the member set, the members file of the base, merged commits still to be named as parents, deferred files with the version the vault still holds, and recent warnings and conflict records. `refs/engram/base` mirrors the base so git keeps its objects.
+Local state, never committed: `.engram-crypt/.git/engram-index.json` holds the commit last mirrored, each path's SHA-256 and object file, and objects waiting for a retry.
 
-## File handling
+## Commands
 
-The scan lists every regular file whose path has no segment starting with a dot and never follows symlinks. A file the scan cannot read, a symlink, a file over the size limit or one with an invalid name is reported and kept unchanged; its object on the remote is left alone, never deleted.
+| Command | What it does |
+|---|---|
+| `engram crypt keygen [--label L]` | Creates this machine's identity and prints the `add` command for a member |
+| `engram crypt whoami` | Prints this machine's label and key |
+| `engram crypt init --remote URL` | Creates the encrypted vault on an empty remote with this machine as its member |
+| `engram crypt join --remote URL [--publish-existing]` | Joins a vault a member added this machine to; a non-empty vault folder needs the flag |
+| `engram crypt members` | Lists the members |
+| `engram crypt add RECIPIENT LABEL` | Gives a new member a keyring copy |
+| `engram crypt remove RECIPIENT\|LABEL` | Removes a member, rotates the vault key and re-encrypts every current note |
+| `engram crypt reencrypt` | Re-encrypts notes still encrypted to an older vault key |
+| `engram crypt sync` | Syncs once |
+| `engram crypt log PATH` | Lists every commit that changed a note's encrypted file, on any side of a merge, with merges (against their first parent) and re-encryptions included |
+| `engram crypt show REV PATH` | Prints a note as of a commit |
 
-Writing is crash-safe at every step. engram reads every local file it will move before it changes anything, writes new files under a temporary name and moves them into place without replacing anything, and moves a file it replaces aside into `.trash/engram-sync/.aside/` first. A file edited by hand during the sync stops that step, and the sync starts again. After a crash, the next sync puts files left aside back where they were. The state moves to the remote head only after the vault is written, and to a commit of this machine's only after the push succeeded.
+With `ENGRAM_READ_ONLY`, a sync fetches, merges and mirrors in, but never commits local changes or pushes, and member changes are refused. `memory_doctor` reports the encryption state, the members, notes waiting to be mirrored out, the warnings of the last sync (skipped files among them) and its error; with `fix=true` it syncs first.
 
-A version sync overwrites goes to `.trash/engram-sync/<time>/` first, unless the same bytes stay in the vault or are an encrypted version this machine holds (in the base, the remote head or its last published state). A file sync deletes goes to the trash unless the same bytes stay in the vault. When two remote names are one file on this file system (case, Unicode normalization, or pairs such as U+13A0 and U+AB70 on APFS), the file already there stays, the other waits with a warning, and a local edit of the one there is published. On file systems without hard links, engram puts a file in place with an exclusive rename (`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` on macOS), and without that with an exclusive create, copy and fsync.
+## Recovery
 
-### Names across file systems
+Sync deletes and overwrites vault files only when their content is a version it mirrored, so every version it replaces is in the encrypted history, at least in this machine's repository. `engram crypt log Notes/Plan.md` lists the commits that changed that note, including the losing side of a merge; `engram crypt show <commit> Notes/Plan.md > Plan.md` gets one back.
 
-The remote holds logical paths: NFC, and compared with case folded when deciding whether two notes can be one file. A team may mix file systems that treat names differently. APFS and HFS+ on macOS hold names that differ only in case or only in Unicode normalization as one file; ext4 on Linux keeps every spelling apart. These rules make every machine end with the same notes without losing any.
+## Stop conditions
 
-A file whose name on disk is not NFC, such as one written in NFD by another tool, syncs under its NFC path. Changes from other machines are written under the spelling the vault already has, for the file and for its folder, so a note or folder named in NFD never gets a second copy spelled in NFC next to it. A file left aside by an interrupted sync goes back under the name it had.
+A sync stops before it changes anything when:
 
-Two files in one vault whose names are equal in NFC exist only where the file system keeps the spellings apart. The one spelled in NFC keeps the path, or the first by name when neither is; the other is not synced, and the next publish renames it next to itself to `<stem>.conflict-<YYYYMMDD-HHMMSS><suffix>`, which then syncs like any file. Two files whose names differ only in case, which only a case-sensitive file system holds, are treated the same way: one keeps its name and the other is renamed before it is published, so both fit on a case-insensitive machine.
+- the identity file is missing, a symlink, readable by others, owned by someone else or not a post-quantum age identity. There is no plaintext fallback;
+- this machine has no keyring copy, neither in its repository nor on the remote (not added yet, removed, or another key in the identity file than the one a member added), or the remote no longer holds one (it was removed). The message names the `engram crypt add` command; after it, the next sync goes on where it stopped;
+- the remote cannot be reached. Writes stay in the vault and go out with a later sync;
+- a git merge engram did not start is in progress in the encrypted repository.
 
-When a merge brings a name that differs only in case from a file in the vault, a case-insensitive file system holds the two as one file, and equal bytes are one note. On a case-sensitive file system they are two files, and the local one is kept as a conflict copy even when its bytes are equal. A file is never removed because another name folds to it. A rename of the case from another machine changes the spelling on disk too, also on ext4 with casefold, where a plain rename between two spellings of one file leaves the old one.
+After an interrupted sync (crash, kill, full disk) the next one aborts its own merge, removes lock files a killed git command left, drops uncommitted changes in the encrypted repository, rebuilds them from the vault and the index, and mirrors in what it had not. Do not run git by hand in `.engram-crypt` while engram syncs: engram takes such a lock file for stale. If the crash fell between the mirror-out commit and saving the index, and the note was edited again before the next sync, that sync sees the committed version as an incoming change and also keeps it as a conflict copy. A repository damaged in other ways needs a hand: delete `.engram-crypt` and run `engram crypt join --publish-existing`.
 
-## Dependencies
+## Known limits
 
-`filippo.io/age` for encryption, `golang.org/x/text` for Unicode normalization and case folding, and the `git` command line.
+- Every sync reads and hashes the whole vault.
+- A rename loses the link to the old path's history; `log` of the old path ends with a deletion.
+- After a removal the name key stays, so a removed member who still reads the repository can tell when a path they know changes.
+- The keyring grows by one identity per removal.
+- A crash between writing a conflict copy and committing the merge can leave a second identical conflict copy.
+- Two names that collide on one file system stay apart until someone renames one.

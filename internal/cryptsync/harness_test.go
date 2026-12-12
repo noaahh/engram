@@ -2,7 +2,6 @@ package cryptsync
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,19 +15,39 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// Keep the developer's git configuration (signing, hooks, templates,
-	// identity) out of the test repositories.
+	// Keep the developer's git configuration out of the test repositories.
 	os.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	if step := os.Getenv("ENGRAM_CRYPT_CRASH_AT"); step != "" {
+	if step := os.Getenv("ENGRAM_TEST_CRASH_AT"); step != "" {
 		os.Exit(crashChild(step))
 	}
 	os.Exit(m.Run())
 }
 
+// crashChild syncs the machine named by the environment and exits the
+// process at step, as a kill would.
+func crashChild(step string) int {
+	cfg := config.Defaults()
+	cfg.Vault = os.Getenv("ENGRAM_TEST_VAULT")
+	cfg.CryptSync = true
+	cfg.CryptIdentity = os.Getenv("ENGRAM_TEST_IDENTITY")
+	c := New(&cfg, &sync.Mutex{}, nil)
+	c.Hook = func(s string) error {
+		if s == step {
+			os.Exit(3)
+		}
+		return nil
+	}
+	if _, err := c.Sync(); err != nil {
+		os.Stderr.WriteString(err.Error())
+		return 1
+	}
+	return 0
+}
+
 // team is a temporary bare remote and the machines that sync through it.
 type team struct {
-	t    *testing.T
+	t    testing.TB
 	tmp  string
 	bare string
 }
@@ -37,23 +56,21 @@ type machine struct {
 	name   string
 	vault  string
 	idPath string
-	cfg    *config.Config
 	c      *Crypt
-	mu     *sync.Mutex
 }
 
-func newTeam(t *testing.T) *team {
+func newTeam(t testing.TB) *team {
 	t.Helper()
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	tm := &team{t: t, tmp: tmp, bare: filepath.Join(tmp, "remote.git")}
-	runGit(t, "", "init", "-q", "--bare", "-b", "main", tm.bare)
+	gitT(t, "", "init", "-q", "--bare", "-b", "main", tm.bare)
 	return tm
 }
 
-func runGit(t *testing.T, dir string, args ...string) string {
+func gitT(t testing.TB, dir string, args ...string) string {
 	t.Helper()
 	if dir != "" {
 		args = append([]string{"-C", dir}, args...)
@@ -65,157 +82,87 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// newMachine makes a vault and an identity for name, not yet connected.
+// newMachine makes a vault and an identity, not yet connected.
 func (tm *team) newMachine(name string) *machine {
 	tm.t.Helper()
-	vault := filepath.Join(tm.tmp, name, "vault")
-	if err := os.MkdirAll(vault, 0o755); err != nil {
+	m := &machine{name: name, vault: filepath.Join(tm.tmp, name, "vault"), idPath: filepath.Join(tm.tmp, name, "key.txt")}
+	if err := os.MkdirAll(m.vault, 0o755); err != nil {
 		tm.t.Fatal(err)
 	}
-	idPath := filepath.Join(tm.tmp, name, "key", "identity.txt")
-	if !fileExists(idPath) {
-		if _, err := GenerateIdentity(idPath, name); err != nil {
-			tm.t.Fatal(err)
-		}
+	if _, err := GenerateIdentity(m.idPath, name); err != nil {
+		tm.t.Fatal(err)
 	}
-	m := &machine{name: name, vault: vault, idPath: idPath}
-	m.reload()
+	m.reload(false)
 	return m
 }
 
-// reload gives the machine a fresh Crypt, as a restarted process would have.
-func (m *machine) reload() {
+// reload gives the machine a fresh Crypt, as a restarted process has.
+func (m *machine) reload(readOnly bool) {
 	cfg := config.Defaults()
 	cfg.Vault = m.vault
 	cfg.CryptSync = true
 	cfg.CryptIdentity = m.idPath
 	cfg.GitPullInterval = 0
-	cfg.Normalize()
-	m.cfg = &cfg
-	m.mu = &sync.Mutex{}
-	m.c = New(m.cfg, m.mu, nil)
+	cfg.ReadOnly = readOnly
+	m.c = New(&cfg, &sync.Mutex{}, nil)
 }
 
-func fileExists(p string) bool {
-	_, err := os.Lstat(p)
-	return err == nil
-}
-
-func (m *machine) member(t *testing.T) Member {
-	t.Helper()
+func (m *machine) id(t testing.TB) *Identity {
 	id, err := LoadIdentity(m.idPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return id.Member()
+	return id
 }
 
-// founder makes a machine that initialises the vault with the given files.
+// founder initialises the vault with files.
 func (tm *team) founder(name string, files map[string]string) *machine {
 	tm.t.Helper()
 	m := tm.newMachine(name)
 	for p, s := range files {
-		m.write(p, s)
+		m.write(tm.t, p, s)
 	}
 	if _, err := m.c.Init(tm.bare); err != nil {
-		tm.t.Fatalf("init: %v", err)
+		tm.t.Fatal(err)
 	}
 	return m
 }
 
-// join adds a new machine through an existing member and joins it.
+// join has by add a new machine and joins it.
 func (tm *team) join(by *machine, name string) *machine {
 	tm.t.Helper()
 	m := tm.newMachine(name)
-	by.add(tm.t, m)
-	tm.joinExisting(m)
+	id := m.id(tm.t)
+	if _, _, err := by.c.Add(id.Recipient(), id.Label); err != nil {
+		tm.t.Fatal(err)
+	}
+	if _, _, err := m.c.Join(tm.bare, false); err != nil {
+		tm.t.Fatal(err)
+	}
 	return m
 }
 
-// add makes m add other as a member.
-func (m *machine) add(t *testing.T, other *machine) {
+func (m *machine) path(p string) string { return filepath.Join(m.vault, filepath.FromSlash(p)) }
+
+func (m *machine) write(t testing.TB, p, s string) {
 	t.Helper()
-	me := other.member(t)
-	if _, _, err := m.c.Add(me.Recipient, me.Label); err != nil {
-		t.Fatalf("%s adds %s: %v", m.name, other.name, err)
-	}
-}
-
-// joinExisting joins a machine that a member already added.
-func (tm *team) joinExisting(m *machine) {
-	tm.t.Helper()
-	if _, _, err := m.c.Join(tm.bare, true); err != nil {
-		tm.t.Fatalf("join %s: %v", m.name, err)
-	}
-}
-
-// pair is alice, who founded a vault with one note, and bob, who joined.
-func (tm *team) pair() (*machine, *machine) {
-	alice := tm.founder("alice", map[string]string{"Notes/Shared.md": note("shared")})
-	bob := tm.join(alice, "bob")
-	if _, err := alice.c.Sync(); err != nil {
-		tm.t.Fatal(err)
-	}
-	return alice, bob
-}
-
-func note(body string) string {
-	return "---\ncreated: 2026-01-01\ncategories: [\"[[Home]]\"]\n---\n\n" + body + "\n"
-}
-
-func (m *machine) write(rel, text string) {
-	p := filepath.Join(m.vault, filepath.FromSlash(rel))
-	os.MkdirAll(filepath.Dir(p), 0o755)
-	if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
-		panic(err)
-	}
-}
-
-func (m *machine) read(t *testing.T, rel string) string {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join(m.vault, filepath.FromSlash(rel)))
-	if err != nil {
+	if err := os.MkdirAll(filepath.Dir(m.path(p)), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.path(p), []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (m *machine) read(p string) string {
+	b, err := os.ReadFile(m.path(p))
+	if err != nil {
+		return "<missing>"
 	}
 	return string(b)
 }
 
-func (m *machine) remove(rel string) {
-	os.Remove(filepath.Join(m.vault, filepath.FromSlash(rel)))
-}
-
-func (m *machine) rename(from, to string) {
-	dst := filepath.Join(m.vault, filepath.FromSlash(to))
-	os.MkdirAll(filepath.Dir(dst), 0o755)
-	if err := os.Rename(filepath.Join(m.vault, filepath.FromSlash(from)), dst); err != nil {
-		panic(err)
-	}
-}
-
-// files is the synced part of the vault: every file outside dot folders.
-func (m *machine) files() map[string]string {
-	out := map[string]string{}
-	filepath.WalkDir(m.vault, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if strings.HasPrefix(d.Name(), ".") && p != m.vault {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Type().IsRegular() {
-			rel, _ := filepath.Rel(m.vault, p)
-			b, _ := os.ReadFile(p)
-			out[filepath.ToSlash(rel)] = string(b)
-		}
-		return nil
-	})
-	return out
-}
-
-func (m *machine) sync(t *testing.T) vaultsync.Result {
+func (m *machine) sync(t testing.TB) vaultsync.Result {
 	t.Helper()
 	res, err := m.c.Sync()
 	if err != nil {
@@ -224,131 +171,123 @@ func (m *machine) sync(t *testing.T) vaultsync.Result {
 	return res
 }
 
-func (m *machine) pending(t *testing.T) int {
+// files lists the vault's content outside dot folders.
+func (m *machine) files(t testing.TB) map[string]string {
 	t.Helper()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.c.StatusLocked().Pending
-}
-
-func (tm *team) head() string { return runGit(tm.t, "", "--git-dir", tm.bare, "rev-parse", "main") }
-
-func (tm *team) commits() int {
-	out := runGit(tm.t, "", "--git-dir", tm.bare, "rev-list", "--count", "main")
-	var n int
-	fmt.Sscan(out, &n)
-	return n
-}
-
-func sameFiles(t *testing.T, ms ...*machine) {
-	t.Helper()
-	first := ms[0].files()
-	for _, m := range ms[1:] {
-		got := m.files()
-		if !mapsEqual(first, got) {
-			t.Fatalf("%s and %s differ:\n%s\n---\n%s", ms[0].name, m.name, dump(first), dump(got))
-		}
-	}
-}
-
-func mapsEqual(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if w, ok := b[k]; !ok || w != v {
-			return false
-		}
-	}
-	return true
-}
-
-func dump(m map[string]string) string {
-	var keys []string
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for _, k := range keys {
-		fmt.Fprintf(&b, "%s: %q\n", k, m[k])
-	}
-	return b.String()
-}
-
-func contains(t *testing.T, haystack string, needles ...string) {
-	t.Helper()
-	for _, n := range needles {
-		if !strings.Contains(haystack, n) {
-			t.Fatalf("%q not in:\n%s", n, haystack)
-		}
-	}
-}
-
-func anyContains(list []string, s string) bool {
-	for _, x := range list {
-		if strings.Contains(x, s) {
-			return true
-		}
-	}
-	return false
-}
-
-// crashChild runs one sync in a child process and exits the moment the
-// named step is reached, without running any deferred cleanup: as close to
-// a kill as a test can get.
-func crashChild(step string) int {
-	cfg := config.Defaults()
-	cfg.Vault = os.Getenv("ENGRAM_CRYPT_VAULT")
-	cfg.CryptSync = true
-	cfg.CryptIdentity = os.Getenv("ENGRAM_CRYPT_IDENTITY")
-	cfg.GitPullInterval = 0
-	cfg.Normalize()
-	c := New(&cfg, &sync.Mutex{}, nil)
-	c.Hook = func(s string) error {
-		if s == step {
-			os.Exit(75)
-		}
-		return nil
-	}
-	var err error
-	switch os.Getenv("ENGRAM_CRYPT_OP") {
-	case "add":
-		r, l, _ := strings.Cut(os.Getenv("ENGRAM_CRYPT_ARG"), " ")
-		_, _, err = c.Add(r, l)
-	case "remove":
-		_, _, err = c.Remove(os.Getenv("ENGRAM_CRYPT_ARG"))
-	case "reencrypt":
-		_, err = c.Reencrypt()
-	default:
-		_, err = c.Sync()
-	}
+	sr, err := scanVault(m.vault)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		t.Fatal(err)
 	}
-	return 0
+	out := map[string]string{}
+	for p, f := range sr.files {
+		out[p] = m.read(f.disk)
+	}
+	return out
 }
 
-// crash runs an operation on m in a child process that dies at step.
-func (m *machine) crash(t *testing.T, step, op, arg string) {
+// keyring is the machine's current keyring.
+func (m *machine) keyring(t testing.TB) *keyring {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), "ENGRAM_CRYPT_CRASH_AT="+step, "ENGRAM_CRYPT_VAULT="+m.vault,
-		"ENGRAM_CRYPT_IDENTITY="+m.idPath, "ENGRAM_CRYPT_OP="+op, "ENGRAM_CRYPT_ARG="+arg)
-	out, err := cmd.CombinedOutput()
-	var ee *exec.ExitError
-	if !errors.As(err, &ee) || ee.ExitCode() != 75 {
-		t.Fatalf("child did not stop at %s: %v\n%s", step, err, out)
+	var kr *keyring
+	if err := m.c.read(func(s *session) { kr = s.kr }); err != nil {
+		t.Fatal(err)
 	}
-	m.reload()
+	return kr
 }
 
-// rollback moves the remote branch back to commit, as a host restoring a
-// backup or a force push would.
-func (tm *team) rollback(commit string) {
-	tm.t.Helper()
-	runGit(tm.t, "", "--git-dir", tm.bare, "update-ref", "refs/heads/main", commit)
+// remoteFiles decrypts the remote branch head with kr.
+func (tm *team) remoteFiles(t testing.TB, kr *keyring) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	list := gitT(t, tm.bare, "ls-tree", "-r", "--name-only", "main", "--", "o")
+	for _, obj := range strings.Fields(list) {
+		cipher := gitBytes(t, tm.bare, "cat-file", "blob", "main:"+obj)
+		plain, err := decrypt(cipher, kr.identities()...)
+		if err != nil {
+			t.Fatalf("remote object %s: %v", obj, err)
+		}
+		p, content, err := unpackObject(plain)
+		if err != nil || kr.objectPath(p) != obj {
+			t.Fatalf("remote object %s: %v", obj, err)
+		}
+		out[p] = string(content)
+	}
+	return out
 }
 
-func doctor(m *machine) string { return strings.Join(m.c.DoctorLines(false), "\n") }
+func gitBytes(t testing.TB, dir string, args ...string) []byte {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return out
+}
+
+func keys(m map[string]string) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// conflictCopies returns the contents of the conflict copies of p.
+func conflictCopies(files map[string]string, p string) []string {
+	ext := filepath.Ext(p)
+	prefix := strings.TrimSuffix(p, ext) + ".conflict-"
+	var out []string
+	for _, k := range keys(files) {
+		if strings.HasPrefix(k, prefix) && strings.HasSuffix(k, ext) {
+			out = append(out, files[k])
+		}
+	}
+	return out
+}
+
+func sameFiles(t testing.TB, what string, a, b map[string]string) {
+	t.Helper()
+	if strings.Join(keys(a), "\n") != strings.Join(keys(b), "\n") {
+		t.Fatalf("%s: different files\n%v\n%v", what, keys(a), keys(b))
+	}
+	for k := range a {
+		if a[k] != b[k] {
+			t.Fatalf("%s: %s differs: %q vs %q", what, k, a[k], b[k])
+		}
+	}
+}
+
+func errorIs[T error](err error) bool {
+	var target T
+	return errors.As(err, &target)
+}
+
+// caseInsensitive probes whether dir's file system folds case.
+func caseInsensitive(t testing.TB, dir string) bool {
+	p := filepath.Join(dir, "CaseProbe")
+	os.WriteFile(p, nil, 0o644)
+	defer os.Remove(p)
+	_, err := os.Stat(filepath.Join(dir, "caseprobe"))
+	return err == nil
+}
+
+func removeFile(t testing.TB, m *machine, p string) {
+	t.Helper()
+	if err := os.Remove(m.path(p)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func renameFile(t testing.TB, m *machine, from, to string) {
+	t.Helper()
+	os.MkdirAll(filepath.Dir(m.path(to)), 0o755)
+	if err := os.Rename(m.path(from), m.path(to)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}

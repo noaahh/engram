@@ -1,279 +1,281 @@
 package cryptsync
 
 import (
+	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 
+	"filippo.io/age"
+
+	"github.com/noaahh/engram/internal/fsutil"
 	"github.com/noaahh/engram/internal/vaultsync"
 )
 
-// The operations behind `engram crypt`. Each takes the vault lock of its
-// Crypt and the process lock of the encrypted repository for the whole
-// command, so it is safe next to a running server.
+// ErrNonEmptyVault stops a join into a vault that already holds files.
+var ErrNonEmptyVault = errors.New("the vault folder is not empty; pass --publish-existing to merge its files with the shared vault")
 
-var (
-	// ErrNonEmptyVault means join found files in the vault folder and needs
-	// the explicit flag to merge and publish them.
-	ErrNonEmptyVault = errors.New("vault folder is not empty")
-	errReadOnly      = errors.New("ENGRAM_READ_ONLY is set: this machine pulls but never pushes, so it cannot change the vault's members or objects")
-)
-
-const existingSampleLimit = 10
-
-func (c *Crypt) withLocks(f func(id *Identity) (vaultsync.Result, error)) (vaultsync.Result, error) {
+// Sync runs one sync.
+func (c *Crypt) Sync() (vaultsync.Result, error) {
 	c.vaultLock.Lock()
 	defer c.vaultLock.Unlock()
-	id, err := c.identity()
-	if err != nil {
-		return vaultsync.Result{}, err
-	}
-	if op := c.vaultMergeInProgress(); op != "" {
-		return vaultsync.Result{}, fmt.Errorf("a git merge that engram did not start is in progress in the vault (%s); "+
-			"encrypted sync is paused until it is committed or aborted", op)
-	}
-	if err := c.repo.initBare(""); err != nil {
-		return vaultsync.Result{}, err
-	}
-	unlock, err := flock(c.dir, lockWait)
-	if err != nil {
-		return vaultsync.Result{}, err
-	}
-	defer unlock()
-	return f(id)
+	return c.run(nil)
 }
 
-// Init creates an encrypted vault on a remote that has none yet, with this
-// machine as the only member, and pushes the vault's files.
-func (c *Crypt) Init(remoteURL string) (vaultsync.Result, error) {
-	if c.cfg.ReadOnly {
-		return vaultsync.Result{}, errReadOnly
+// setUp creates the encrypted repository, fetches and returns the remote
+// head, "" for an empty remote. If f stops, it removes what it created.
+func (c *Crypt) setUp(url string, f func(remote string)) (err error) {
+	if fsutil.Exists(c.gitDir()) {
+		return fmt.Errorf("encrypted sync is already set up in %s", c.dir)
 	}
-	if stateExists(c.dir) {
-		return c.withLocks(func(id *Identity) (vaultsync.Result, error) {
-			st, err := loadState(c.dir)
-			if err != nil {
-				return vaultsync.Result{}, err
+	created := !fsutil.Exists(c.dir)
+	defer func() {
+		if err != nil && created {
+			os.RemoveAll(c.dir)
+		} else if err != nil {
+			os.RemoveAll(c.gitDir())
+		}
+	}()
+	defer catch(&err)
+	c.create(url)
+	f(c.fetch())
+	return nil
+}
+
+// Init creates the encrypted vault on an empty remote with this machine as
+// its only member and publishes the vault's files.
+func (c *Crypt) Init(url string) (vaultsync.Result, error) {
+	c.vaultLock.Lock()
+	defer c.vaultLock.Unlock()
+	me, err := LoadIdentity(c.cfg.CryptIdentity)
+	if err == nil {
+		err = c.setUp(url, func(remote string) {
+			if remote != "" {
+				check(errors.New("the remote already holds an encrypted vault; use `engram crypt join`"))
 			}
-			if st.Base != "" {
-				return vaultsync.Result{}, fmt.Errorf("%s already holds an encrypted vault", c.dir)
-			}
-			// An init that stopped before its first push: finish it.
-			return c.runFlocked(id, "init", opts{push: true})
+			s := &session{c: c, kr: newKeyring()}
+			s.writeMember(me.Member())
+			s.commit()
 		})
 	}
-	if remoteURL == "" {
-		return vaultsync.Result{}, errors.New("init needs the remote's URL")
-	}
-	if err := c.repo.initBare(remoteURL); err != nil {
+	if err != nil {
 		return vaultsync.Result{}, err
 	}
-	return c.withLocks(func(id *Identity) (vaultsync.Result, error) {
-		head, err := c.repo.fetch()
-		if err != nil {
-			return vaultsync.Result{}, fmt.Errorf("cannot reach the remote: %w", err)
+	return c.run(nil)
+}
+
+// Join clones the encrypted vault a member added this machine to and
+// decrypts it into the vault. Files already in the vault are published
+// only with publishExisting: one that differs from the shared version stays
+// and the shared version is saved beside it as a conflict copy. With
+// ErrNonEmptyVault, the existing files are returned.
+func (c *Crypt) Join(url string, publishExisting bool) (existing []string, res vaultsync.Result, err error) {
+	c.vaultLock.Lock()
+	defer c.vaultLock.Unlock()
+	sr, err := scanVault(c.vault)
+	if _, kerr := LoadIdentity(c.cfg.CryptIdentity); kerr != nil || err != nil {
+		return nil, res, errors.Join(kerr, err)
+	}
+	for p := range sr.files {
+		existing = append(existing, p)
+	}
+	if slices.Sort(existing); len(existing) > 0 && !publishExisting {
+		return existing, res, ErrNonEmptyVault
+	}
+	var syncErr error
+	err = c.setUp(url, func(remote string) {
+		if remote == "" {
+			check(errors.New("the remote holds no encrypted vault yet; run `engram crypt init` first"))
 		}
-		if head != "" {
-			return vaultsync.Result{}, fmt.Errorf("the remote already holds a vault on branch %s; use `engram crypt join`", c.repo.branch)
+		c.must("checkout", "-q", "-B", c.branch, remote)
+		res, syncErr = c.run(nil)
+		if nm := (*NotMemberError)(nil); errors.As(syncErr, &nm) {
+			check(syncErr)
 		}
-		st := &State{Entries: map[string]Entry{}, Members: memberLines([]Member{id.Member()})}
-		if err := saveState(c.dir, st); err != nil {
-			return vaultsync.Result{}, err
-		}
-		return c.runFlocked(id, "init", opts{push: true})
 	})
+	return nil, res, cmp.Or(err, syncErr) // after joining, a later sync retries what failed
 }
 
-// JoinInfo describes the vault a machine joined, or would publish into.
-type JoinInfo struct {
-	Members        []Member
-	ExistingCount  int
-	ExistingSample []string
-}
-
-// Join connects this machine to an existing encrypted vault once a member
-// has added its key. If the vault folder already holds files, it lists them
-// and refuses with ErrNonEmptyVault unless publishExisting is set; then the
-// files are merged with the remote two ways, without deleting anything.
-func (c *Crypt) Join(remoteURL string, publishExisting bool) (JoinInfo, vaultsync.Result, error) {
-	var info JoinInfo
-	if stateExists(c.dir) {
-		if st, err := loadState(c.dir); err == nil && st.Base != "" {
-			return info, vaultsync.Result{}, fmt.Errorf("%s already holds an encrypted vault", c.dir)
-		}
-	}
-	if remoteURL == "" {
-		return info, vaultsync.Result{}, errors.New("join needs the remote's URL")
-	}
-	if err := c.repo.initBare(remoteURL); err != nil {
-		return info, vaultsync.Result{}, err
-	}
-	res, err := c.withLocks(func(id *Identity) (vaultsync.Result, error) {
-		head, err := c.repo.fetch()
-		if err != nil {
-			return vaultsync.Result{}, fmt.Errorf("cannot reach the remote: %w", err)
-		}
-		if head == "" {
-			return vaultsync.Result{}, fmt.Errorf("the remote has no encrypted vault on branch %s yet; a member runs `engram crypt init` first", c.repo.branch)
-		}
-		h, err := c.readTree(id, head, nil)
-		if err != nil {
-			return vaultsync.Result{}, err
-		}
-		empty := &State{}
-		if h.membersErr != nil {
-			return vaultsync.Result{}, c.notMember(empty, id, head, h.membersErr)
-		}
-		if _, ok := findMember(h.members, id.Recipient()); !ok {
-			return vaultsync.Result{}, c.notMember(empty, id, head, errNotListed)
-		}
-		info.Members = h.members
-		if sr, serr := scanVault(c.vault); serr == nil && len(sr.files) > 0 {
-			paths := sr.files.paths()
-			info.ExistingCount = len(paths)
-			info.ExistingSample = paths[:min(existingSampleLimit, len(paths))]
-		}
-		if info.ExistingCount > 0 && !publishExisting {
-			return vaultsync.Result{}, ErrNonEmptyVault
-		}
-		if err := saveState(c.dir, &State{Entries: map[string]Entry{}}); err != nil {
-			return vaultsync.Result{}, err
-		}
-		return c.runFlocked(id, "join", opts{push: true})
+// Members lists the members as of the last sync, by label.
+func (c *Crypt) Members() (ms []Member, err error) {
+	err = c.read(func(s *session) {
+		ms, _ = s.members()
+		slices.SortFunc(ms, func(a, b Member) int { return strings.Compare(a.Label, b.Label) })
 	})
-	return info, res, err
+	return ms, err
 }
 
-// Add adds a member and re-encrypts every object to the new set in one
-// commit.
+// read opens the repository for a command that changes nothing on the remote.
+func (c *Crypt) read(f func(*session)) (err error) {
+	c.vaultLock.Lock()
+	defer c.vaultLock.Unlock()
+	defer catch(&err)
+	s, unlock := c.open(&vaultsync.Result{})
+	defer unlock()
+	f(s)
+	return nil
+}
+
+// admin runs a sync with a member change that is committed and pushed with it.
+func (c *Crypt) admin(change func(*session)) (vaultsync.Result, error) {
+	if c.cfg.ReadOnly {
+		return vaultsync.Result{}, errors.New("ENGRAM_READ_ONLY is set; member changes are refused")
+	}
+	c.vaultLock.Lock()
+	defer c.vaultLock.Unlock()
+	return c.run(change)
+}
+
+// Add gives a new member a copy of the keyring. Nothing is re-encrypted.
 func (c *Crypt) Add(recipient, label string) (Member, vaultsync.Result, error) {
 	m, err := NewMember(recipient, label)
 	if err != nil {
-		return Member{}, vaultsync.Result{}, err
+		return m, vaultsync.Result{}, err
 	}
-	res, err := c.edit(func(ms []Member) []Member {
-		for i, x := range ms {
-			if x.Recipient == m.Recipient {
-				ms[i].Label = m.Label
-				return ms
-			}
+	res, err := c.admin(func(s *session) {
+		if fsutil.Exists(c.dir + "/" + memberPath(m.Recipient)) {
+			check(fmt.Errorf("%s is already a member", m.Label))
 		}
-		return append(ms, m)
+		s.writeMember(m)
 	})
 	return m, res, err
 }
 
-// Remove removes a member, named by its key or its label, and re-encrypts
-// every object to the others in one commit.
-func (c *Crypt) Remove(who string) (Member, vaultsync.Result, error) {
-	var removed Member
-	res, err := c.withLocks(func(id *Identity) (vaultsync.Result, error) {
-		if c.cfg.ReadOnly {
-			return vaultsync.Result{}, errReadOnly
+// Remove deletes a member's keyring copy, puts a fresh vault identity in
+// front and re-encrypts every note and keyring copy to it in one commit.
+func (c *Crypt) Remove(who string) (gone Member, res vaultsync.Result, err error) {
+	res, err = c.admin(func(s *session) {
+		ms, _ := s.members()
+		ms = slices.DeleteFunc(ms, func(m Member) bool { return m.Recipient != who && m.Label != who })
+		if len(ms) != 1 {
+			check(fmt.Errorf("no member, or more than one, has the key or label %q", who))
+		} else if ms[0].Recipient == s.me.Recipient() {
+			check(errors.New("refusing to remove this machine's own key; run remove on another member's machine"))
 		}
-		st, err := loadState(c.dir)
-		if err != nil {
-			return vaultsync.Result{}, stateLost(err, c.repo.remoteURL())
-		}
-		if removed, err = findWho(st.members(), who); err != nil {
-			return vaultsync.Result{}, err
-		}
-		if removed.Recipient == id.Recipient() {
-			return vaultsync.Result{}, errors.New("a machine cannot remove its own key; ask another member to remove it")
-		}
-		found := false
-		res, err := c.runFlocked(id, "remove", opts{push: true, editMembers: func(ms []Member) []Member {
-			found = false
-			var out []Member
-			for _, x := range ms {
-				if x.Recipient != removed.Recipient {
-					out = append(out, x)
-				} else {
-					found = true
-				}
-			}
-			return out
-		}})
-		if err == nil && !found {
-			err = fmt.Errorf("%s is not a member of the vault on the remote (a change synced just now already removed it), so there was nothing to remove", removed.Label)
-		}
-		return res, err
+		gone = ms[0]
+		c.must("rm", "-q", "--", memberPath(gone.Recipient))
+		s.refresh(true)
 	})
-	return removed, res, err
+	return gone, res, err
 }
 
-func findWho(ms []Member, who string) (Member, error) {
-	if m, ok := findMember(ms, who); ok {
-		return m, nil
-	}
-	var byLabel []Member
-	for _, m := range ms {
-		if m.Label == who {
-			byLabel = append(byLabel, m)
-		}
-	}
-	switch len(byLabel) {
-	case 1:
-		return byLabel[0], nil
-	case 0:
-		return Member{}, fmt.Errorf("no member has the key or label %q; `engram crypt members` lists them", who)
-	}
-	return Member{}, fmt.Errorf("more than one member is labelled %q; name the one to remove by its key", who)
-}
-
-func (c *Crypt) edit(f func([]Member) []Member) (vaultsync.Result, error) {
-	return c.withLocks(func(id *Identity) (vaultsync.Result, error) {
-		if c.cfg.ReadOnly {
-			return vaultsync.Result{}, errReadOnly
-		}
-		if _, err := loadState(c.dir); err != nil {
-			return vaultsync.Result{}, stateLost(err, c.repo.remoteURL())
-		}
-		return c.runFlocked(id, "members", opts{push: true, editMembers: f})
-	})
-}
-
-// Reencrypt encrypts every object again to the current members.
+// Reencrypt re-encrypts every object the newest vault identity cannot open.
 func (c *Crypt) Reencrypt() (vaultsync.Result, error) {
-	return c.withLocks(func(id *Identity) (vaultsync.Result, error) {
-		if c.cfg.ReadOnly {
-			return vaultsync.Result{}, errReadOnly
+	return c.admin(func(s *session) { s.reencrypt(false) })
+}
+
+// Log lists the commits that changed the encrypted file of the note at
+// vault path p, newest first: on any branch of the history, merges and
+// re-encryptions included.
+func (c *Crypt) Log(p string) (lines []string, err error) {
+	err = c.read(func(s *session) {
+		what := map[string]string{"A": " created", "M": " changed", "D": " deleted"}
+		for _, line := range strings.Fields(c.must("log", "--full-history", "--diff-merges=first-parent", "--format=%h", "--name-status", "--", s.kr.objectPath(p))) {
+			if w, ok := what[line]; ok && len(lines) > 0 {
+				lines[len(lines)-1] += w
+			} else if !strings.Contains(line, "/") {
+				lines = append(lines, line)
+			}
 		}
-		if !stateExists(c.dir) {
-			return vaultsync.Result{}, fmt.Errorf("%s holds no encrypted vault; run `engram crypt init` or `engram crypt join`", c.dir)
-		}
-		return c.runFlocked(id, "reencrypt", opts{push: true, reencrypt: true})
 	})
+	return lines, err
 }
 
-// Sync pulls and, unless the machine is read-only, publishes once.
-func (c *Crypt) Sync() (vaultsync.Result, error) {
-	c.vaultLock.Lock()
-	defer c.vaultLock.Unlock()
-	return c.run("sync", opts{push: true})
-}
-
-// MembersReport lists the members as this machine last synced them.
-func (c *Crypt) MembersReport() (string, error) {
-	c.vaultLock.Lock()
-	defer c.vaultLock.Unlock()
-	st, err := loadState(c.dir)
-	if err != nil {
-		return "", stateLost(err, c.repo.remoteURL())
-	}
-	me := ""
-	if id, err := c.identity(); err == nil {
-		me = id.Recipient()
-	}
-	var b strings.Builder
-	ms := sortMembers(st.members())
-	fmt.Fprintf(&b, "%d members, as of the last sync:\n", len(ms))
-	for _, m := range ms {
-		tag := ""
-		if m.Recipient == me {
-			tag = "  (this machine)"
+// Show returns the note at vault path p as of commit rev.
+func (c *Crypt) Show(rev, p string) (content []byte, err error) {
+	err = c.read(func(s *session) {
+		obj := s.kr.objectPath(p)
+		commit, err := c.git("rev-parse", "--verify", "-q", rev+"^{commit}")
+		if err != nil || strings.HasPrefix(rev, "-") {
+			check(fmt.Errorf("no commit %q in the encrypted repository", rev))
 		}
-		fmt.Fprintf(&b, "  %s  %s%s\n", m.Label, m.Recipient, tag)
+		cipher, err := c.git("cat-file", "blob", strings.TrimSpace(commit)+":"+obj)
+		if err != nil {
+			check(fmt.Errorf("%s does not exist at %s; `engram crypt log` lists the commits that changed it", p, rev))
+		}
+		_, content, err = s.openObject(obj, []byte(cipher))
+		check(err)
+	})
+	return content, err
+}
+
+// writeMember writes m's keyring copy, encrypted to m and to the newest
+// vault identity, so every member can list the members.
+func (s *session) writeMember(m Member) {
+	to, err := age.ParseHybridRecipient(m.Recipient)
+	check(err)
+	check(os.MkdirAll(s.c.dir+"/keys", 0o700))
+	check(os.WriteFile(s.c.dir+"/"+memberPath(m.Recipient), encrypt(packMember(m, s.kr), to, s.kr.newest().Recipient()), 0o600))
+}
+
+// members decrypts every keyring file and adds the identities they hold
+// to s.kr. stale lists the members whose file holds less than s.kr or is
+// not encrypted to its newest identity.
+func (s *session) members() (ms, stale []Member) {
+	var krs []*keyring
+	for _, p := range strings.Split(s.c.must("ls-files", "-z", "--", "keys"), "\x00") {
+		cipher, rerr := os.ReadFile(s.c.dir + "/" + p)
+		plain, derr := decrypt(cipher, s.kr.identities()...)
+		m, kr, uerr := unpackMember(plain)
+		if !memberRE.MatchString(p) || rerr != nil {
+			continue
+		} else if derr != nil || uerr != nil || memberPath(m.Recipient) != p {
+			s.warn("keyring file %s cannot be read with this vault's keys", p)
+			continue
+		}
+		s.kr.union(kr)
+		ms, krs = append(ms, m), append(krs, kr)
+		if !opens(cipher, s.kr.newest()) {
+			krs[len(krs)-1] = nil
+		}
 	}
-	return b.String(), nil
+	for i, m := range ms {
+		if krs[i] == nil || !bytes.Equal(packMember(m, krs[i]), packMember(m, s.kr)) {
+			stale = append(stale, m)
+		}
+	}
+	return ms, stale
+}
+
+// refresh rewrites keyring files that miss identities this machine knows,
+// such as one added while another member was removed. With rotate, or when
+// the keyring joins two that both rotated (its newest generation is below
+// the number of identities), it first puts a fresh vault identity in front,
+// rewrites every keyring file and re-encrypts every object to it. After a
+// merge of two sides with different newest identities, it re-encrypts the
+// objects not encrypted to the newest one.
+func (s *session) refresh(rotate bool) {
+	ms, stale := s.members()
+	if rotate || s.kr.keys[0].gen < len(s.kr.keys) {
+		s.kr.rotate()
+		s.reencrypt(true)
+		stale = ms
+	} else if s.mixed {
+		s.reencrypt(false)
+	}
+	s.mixed = false
+	for _, m := range stale {
+		s.writeMember(m)
+	}
+	s.commit()
+}
+
+// reencrypt re-encrypts to the newest vault identity all objects, or only
+// those it cannot open.
+func (s *session) reencrypt(all bool) {
+	for _, p := range strings.Split(s.c.must("ls-files", "-z", "--", "o"), "\x00") {
+		cipher, rerr := os.ReadFile(s.c.dir + "/" + p)
+		if p == "" || rerr != nil || !all && opens(cipher, s.kr.newest()) {
+			continue
+		}
+		plain, err := decrypt(cipher, s.kr.identities()...)
+		if err != nil {
+			s.warn("object %s cannot be read with this vault's keys and was not re-encrypted", p)
+			continue
+		}
+		check(os.WriteFile(s.c.dir+"/"+p, encrypt(plain, s.kr.newest().Recipient()), 0o600))
+	}
 }

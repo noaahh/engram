@@ -2,6 +2,7 @@ package cryptsync
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"math/bits"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -19,389 +21,242 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// The remote tree holds one members file and one object per vault file,
-// fanned out by the first two characters of the id.
+// Format version 5; nothing reads earlier versions.
 const (
-	membersFile  = "members.age"
-	objectPrefix = "o/"
-
-	objectMagic  = "engram-object/4"
-	membersMagic = "engram-members/4"
-
-	// Every commit has this message, a neutral identity and a fixed date, so
-	// the remote learns no names, no local clock and no time zone.
-	commitMessage = "sync\n"
-	commitName    = "engram"
-	commitEmail   = "engram@invalid"
-	commitDate    = "946684800 +0000"
-
-	// Path limits are the lowest of the supported systems: a file name is
-	// at most 255 bytes on Linux and on APFS, and macOS refuses a full path
-	// over 1024 bytes. A vault path may use 720 of those, leaving 224 for
-	// the vault's own location and 80 for the .trash/engram-sync/.aside/
-	// prefix used during atomic overwrites and removals.
-	maxPathBytes    = 720
-	maxSegmentBytes = 255
-
-	// maxMembers bounds the member list and so the size of the members file
-	// and of every object's header (one age stanza of about 1.6 KB each).
-	maxMembers = 100
-	// maxMembersBytes bounds the members file read from the remote.
-	maxMembersBytes = 1 << 20
+	objectMagic  = "engram-object/5"
+	keyringMagic = "engram-keyring/5"
+	maxFileBytes = 64 << 20
 )
 
 var (
-	idRE        = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	labelRE     = regexp.MustCompile(`^[A-Za-z0-9._@+-]{1,64}$`)
-	errBadMagic = errors.New("not an engram object of this format version")
+	labelRE  = regexp.MustCompile(`^[A-Za-z0-9._@+-]{1,64}$`)
+	memberRE = regexp.MustCompile(`^keys/[0-9a-f]{16}\.age$`)
 )
 
-// newID returns a fresh random object id.
-func newID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(err)
-	}
-	return hex.EncodeToString(b[:])
-}
-
-var emptySHA256 = sha256Hex(nil)
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func objectPath(id string) string { return objectPrefix + id[:2] + "/" + id }
-
-// objectID returns the id an object path names, or "" if the path is not a
-// well-formed object path.
-func objectID(treePath string) string {
-	rest, ok := strings.CutPrefix(treePath, objectPrefix)
-	if !ok {
-		return ""
-	}
-	fan, id, ok := strings.Cut(rest, "/")
-	if !ok || !idRE.MatchString(id) || fan != id[:2] {
-		return ""
-	}
-	return id
-}
-
-// paddedLength is the size an envelope of n bytes is padded to: whole KiB up
-// to 64 KiB (at least 1 KiB), Padme above, which leaks O(log log n) bits of
-// the length and costs at most 12 percent.
-func paddedLength(n int) int {
-	if n <= 1024 {
-		return 1024
-	}
-	if n <= 64*1024 {
-		return (n + 1023) / 1024 * 1024
-	}
-	e := bits.Len(uint(n)) - 1 // floor(log2 n)
-	s := bits.Len(uint(e))     // bits needed to write e
-	m := (1 << uint(e-s)) - 1  // mask of the low bits to clear
-	return (n + m) &^ m
-}
-
-// errPathTooLong marks a path that is over the format's length limits.
-var errPathTooLong = errors.New("path too long")
-
-// CheckPath validates a vault-relative path from a remote object or the
-// local scan. It keeps every write inside the vault, out of dot folders on
-// every supported file system and within the format's length limits.
-func CheckPath(p string) error {
-	switch {
-	case p == "":
-		return errors.New("empty path")
-	case !utf8.ValidString(p):
-		return errors.New("path is not valid UTF-8")
-	case strings.ContainsAny(p, "\x00\\"):
-		return errors.New("path contains a NUL or backslash")
-	case strings.HasPrefix(p, "/"):
-		return errors.New("absolute path")
-	case !norm.NFC.IsNormalString(p):
-		return errors.New("path is not in Unicode NFC form")
-	}
-	for _, seg := range strings.Split(p, "/") {
-		switch {
-		case seg == "" || seg == "." || seg == "..":
-			return fmt.Errorf("bad path segment %q", seg)
-		case strings.HasPrefix(seg, "."):
-			return fmt.Errorf("segment %q starts with a dot", seg)
-		}
-		for _, r := range seg {
-			if r < 0x20 || r == 0x7f {
-				return errors.New("path contains a control character")
-			}
-		}
-		if err := checkLookalike(seg); err != nil {
-			return err
-		}
-	}
-	if len(p) > maxPathBytes {
-		return fmt.Errorf("%w: %d bytes, the limit is %d", errPathTooLong, len(p), maxPathBytes)
-	}
-	for _, seg := range strings.Split(p, "/") {
-		if len(seg) > maxSegmentBytes {
-			return fmt.Errorf("%w: a name of %d bytes, the limit is %d", errPathTooLong, len(seg), maxSegmentBytes)
-		}
-	}
-	return nil
-}
-
-// hfsIgnorable reports the code points HFS+ drops when it compares names,
-// the same list git checks in is_hfs_dotgit.
-func hfsIgnorable(r rune) bool {
-	switch {
-	case r >= 0x200c && r <= 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x206a && r <= 0x206f, r == 0xfeff:
-		return true
-	}
-	return false
-}
-
-var shortGitName = regexp.MustCompile(`(?i)^git~[0-9]+$`)
-
-// checkLookalike refuses a segment that a file system would treat as a dot
-// name or as git's folder: HFS+ ignores some invisible code points, so
-// "‌.git" is ".git" there; NTFS drops trailing dots and spaces and
-// knows ".git" by its short name "GIT~1". Invisible characters inside a name,
-// as Persian titles use, stay allowed.
-func checkLookalike(seg string) error {
-	stripped := strings.Map(func(r rune) rune {
-		if hfsIgnorable(r) {
-			return -1
-		}
-		return r
-	}, seg)
-	trimmed := strings.TrimRight(stripped, ". ")
-	switch {
-	case strings.HasPrefix(stripped, "."):
-		return fmt.Errorf("segment %q is a dot name on some file systems", seg)
-	case trimmed == "":
-		return fmt.Errorf("segment %q is empty on some file systems", seg)
-	case shortGitName.MatchString(trimmed):
-		return fmt.Errorf("segment %q names .git on some file systems", seg)
-	}
-	return nil
-}
-
-type envelopeHeader struct {
-	ID   string `json:"id"`
-	Path string `json:"path"`
-	Len  int    `json:"len"`
-	// To is the digest of the member set the object is encrypted to, so a
-	// machine can tell which objects still need re-encrypting after a
-	// membership change without trying keys it does not have.
-	To string `json:"to"`
-}
-
-// packEnvelope builds the plaintext of an object: magic line, JSON header
-// line, the file's bytes, zero padding.
-func packEnvelope(id, path, to string, content []byte) []byte {
-	hdr, err := json.Marshal(envelopeHeader{ID: id, Path: path, Len: len(content), To: to})
-	if err != nil {
-		panic(err)
-	}
-	n := len(objectMagic) + 1 + len(hdr) + 1 + len(content)
-	buf := make([]byte, 0, paddedLength(n))
-	buf = append(buf, objectMagic...)
-	buf = append(buf, '\n')
-	buf = append(buf, hdr...)
-	buf = append(buf, '\n')
-	buf = append(buf, content...)
-	return buf[:paddedLength(n)]
-}
-
-// unpackEnvelope checks an object's plaintext against the id it is stored
-// under and validates its vault path. It returns the path, the member-set
-// digest and the file's bytes.
-func unpackEnvelope(id string, data []byte) (string, string, []byte, error) {
-	magic, rest, ok := bytes.Cut(data, []byte{'\n'})
-	if !ok || string(magic) != objectMagic {
-		return "", "", nil, errBadMagic
-	}
-	line, body, ok := bytes.Cut(rest, []byte{'\n'})
-	if !ok {
-		return "", "", nil, errors.New("object header is not terminated")
-	}
-	var h envelopeHeader
-	if err := json.Unmarshal(line, &h); err != nil {
-		return "", "", nil, fmt.Errorf("object header: %v", err)
-	}
-	if h.ID != id {
-		return "", "", nil, fmt.Errorf("object stored as %s claims to be %s", id, h.ID)
-	}
-	if h.Len < 0 || h.Len > len(body) {
-		return "", "", nil, errors.New("object is shorter than its header says")
-	}
-	if err := CheckPath(h.Path); err != nil {
-		return "", "", nil, fmt.Errorf("object %s has an invalid path: %v", id, err)
-	}
-	return h.Path, h.To, body[:h.Len], nil
-}
-
-// Members ---------------------------------------------------------------------
-
-// Member is one person's machine: an age recipient to encrypt to and a label
-// for people to recognise it by.
-type Member struct {
-	Recipient string
-	Label     string
-}
-
-// ParseRecipient checks an age recipient as encrypted sync uses them.
-func ParseRecipient(s string) error {
-	if !strings.HasPrefix(s, "age1pq1") {
-		return errors.New("a member's key must be a post-quantum age recipient (age1pq1...)")
-	}
-	if _, err := age.ParseHybridRecipient(s); err != nil {
-		return fmt.Errorf("member key: %v", err)
-	}
-	return nil
-}
+// Member is one person's machine: an age recipient and a label.
+type Member struct{ Recipient, Label string }
 
 // NewMember checks a recipient and a label.
 func NewMember(recipient, label string) (Member, error) {
 	if !labelRE.MatchString(label) {
 		return Member{}, fmt.Errorf("label %q must be 1 to 64 letters, digits or ._@+-", label)
 	}
-	if err := ParseRecipient(recipient); err != nil {
-		return Member{}, err
+	if _, err := age.ParseHybridRecipient(recipient); err != nil || !strings.HasPrefix(recipient, "age1pq1") {
+		return Member{}, errors.New("a member's key must be a post-quantum age recipient (age1pq1...)")
 	}
 	return Member{Recipient: recipient, Label: label}, nil
 }
 
-// Short is an abbreviated recipient for listings.
-func (m Member) Short() string {
-	if len(m.Recipient) <= 20 {
-		return m.Recipient
-	}
-	return m.Recipient[:12] + "..." + m.Recipient[len(m.Recipient)-8:]
+// memberPath is the file that holds a member's copy of the keyring.
+func memberPath(recipient string) string {
+	sum := sha256.Sum256([]byte(recipient))
+	return "keys/" + hex.EncodeToString(sum[:8]) + ".age"
 }
 
-// sortMembers orders members by recipient, the order the members file uses.
-func sortMembers(ms []Member) []Member {
-	out := slices.Clone(ms)
-	slices.SortFunc(out, func(a, b Member) int { return strings.Compare(a.Recipient, b.Recipient) })
+// keyring is what every member holds: the name key and the vault
+// identities, newest first. A new identity's generation is the number of
+// identities before it plus one.
+type keyring struct {
+	nameKey []byte
+	keys    []vaultKey
+}
+
+type vaultKey struct {
+	gen int
+	id  *age.HybridIdentity
+}
+
+func newKeyring() *keyring {
+	k := &keyring{nameKey: make([]byte, 32)}
+	rand.Read(k.nameKey)
+	k.rotate()
+	return k
+}
+
+// rotate puts a fresh vault identity in front.
+func (k *keyring) rotate() {
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		panic(err)
+	}
+	k.keys = append([]vaultKey{{len(k.keys) + 1, id}}, k.keys...)
+}
+
+func (k *keyring) newest() *age.HybridIdentity { return k.keys[0].id }
+
+func (k *keyring) identities() []age.Identity {
+	var out []age.Identity
+	for _, v := range k.keys {
+		out = append(out, v.id)
+	}
 	return out
 }
 
-func findMember(ms []Member, recipient string) (Member, bool) {
-	for _, m := range ms {
-		if m.Recipient == recipient {
-			return m, true
+// union adds the identities of o that k lacks, ordered by generation and
+// then by recipient, so every machine orders a joined keyring alike. After
+// two keyrings that both rotated are joined, the newest generation is
+// below the count and the keyring must rotate again: a member removed on
+// one side may hold the newest identity of the other.
+func (k *keyring) union(o *keyring) {
+	for _, v := range o.keys {
+		if !slices.ContainsFunc(k.keys, func(w vaultKey) bool { return w.id.String() == v.id.String() }) {
+			k.keys = append(k.keys, v)
 		}
 	}
-	return Member{}, false
+	slices.SortFunc(k.keys, func(a, b vaultKey) int {
+		if a.gen != b.gen {
+			return b.gen - a.gen
+		}
+		return strings.Compare(a.id.Recipient().String(), b.id.Recipient().String())
+	})
 }
 
-// setDigest names a member set by its recipients; labels do not count.
-func setDigest(ms []Member) string {
-	var b strings.Builder
-	b.WriteString(membersMagic + "\n")
-	for _, m := range sortMembers(ms) {
-		b.WriteString(m.Recipient + "\n")
-	}
-	return sha256Hex([]byte(b.String()))[:32]
+// objectPath is where the note at vault path p is stored.
+func (k *keyring) objectPath(p string) string {
+	mac := hmac.New(sha256.New, k.nameKey)
+	mac.Write([]byte(norm.NFC.String(p)))
+	h := hex.EncodeToString(mac.Sum(nil))
+	return "o/" + h[:2] + "/" + h
 }
 
-// packMembers builds the members file's plaintext, zero-padded like an
-// object so its size does not tell how many members there are.
-func packMembers(ms []Member) []byte {
-	var b strings.Builder
-	b.WriteString(membersMagic + "\n")
-	for _, m := range sortMembers(ms) {
-		b.WriteString("member " + m.Recipient + " " + m.Label + "\n")
-	}
-	out := []byte(b.String())
-	return append(out, make([]byte, paddedLength(len(out))-len(out))...)
+// keyringFile is the JSON plaintext of a member's keyring file.
+type keyringFile struct {
+	Format    string    `json:"format"`
+	Recipient string    `json:"recipient"`
+	Label     string    `json:"label"`
+	NameKey   []byte    `json:"name_key"`
+	Keys      []fileKey `json:"keys"`
 }
 
-func unpackMembers(data []byte) ([]Member, error) {
-	text, pad, _ := bytes.Cut(data, []byte{0})
-	for _, c := range pad {
-		if c != 0 {
-			return nil, errors.New("members file padding is not zero")
-		}
-	}
-	lines := strings.Split(strings.TrimSuffix(string(text), "\n"), "\n")
-	if len(lines) < 2 || lines[0] != membersMagic {
-		return nil, errors.New("not an engram members file of this format version")
-	}
-	var ms []Member
-	seen := map[string]bool{}
-	for _, line := range lines[1:] {
-		f := strings.Fields(line)
-		if len(f) != 3 || f[0] != "member" {
-			return nil, fmt.Errorf("unexpected line in members file: %q", line)
-		}
-		m, err := NewMember(f[1], f[2])
-		if err != nil {
-			return nil, err
-		}
-		if seen[m.Recipient] {
-			return nil, errors.New("members file lists a key twice")
-		}
-		seen[m.Recipient] = true
-		ms = append(ms, m)
-	}
-	if len(ms) < 1 || len(ms) > maxMembers {
-		return nil, fmt.Errorf("members file must list between 1 and %d members", maxMembers)
-	}
-	return ms, nil
+type fileKey struct {
+	Gen      int    `json:"gen"`
+	Identity string `json:"identity"`
 }
 
-// age helpers -----------------------------------------------------------------
-
-func recipientsOf(ms []Member) ([]age.Recipient, error) {
-	out := make([]age.Recipient, 0, len(ms))
-	for _, m := range ms {
-		r, err := age.ParseHybridRecipient(m.Recipient)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
+func packMember(m Member, k *keyring) []byte {
+	f := keyringFile{Format: keyringMagic, Recipient: m.Recipient, Label: m.Label, NameKey: k.nameKey}
+	for _, v := range k.keys {
+		f.Keys = append(f.Keys, fileKey{v.gen, v.id.String()})
 	}
-	return out, nil
+	b, _ := json.Marshal(f)
+	return pad(b)
 }
 
-func encrypt(plain []byte, recipients []age.Recipient) ([]byte, error) {
+func unpackMember(data []byte) (Member, *keyring, error) {
+	var f keyringFile
+	text, _, _ := bytes.Cut(data, []byte{0})
+	if json.Unmarshal(text, &f) != nil || f.Format != keyringMagic || len(f.NameKey) != 32 || len(f.Keys) == 0 {
+		return Member{}, nil, errors.New("not a keyring file of this format version")
+	}
+	m, err := NewMember(f.Recipient, f.Label)
+	k := &keyring{nameKey: f.NameKey}
+	for _, v := range f.Keys {
+		id, perr := age.ParseHybridIdentity(v.Identity)
+		if perr != nil || v.Gen < 1 {
+			err = errors.New("keyring file holds an invalid identity")
+		} else {
+			k.union(&keyring{keys: []vaultKey{{v.Gen, id}}})
+		}
+	}
+	return m, k, err
+}
+
+// packObject is the plaintext of an object: the magic line, the path, the
+// length of the content in decimal, each on a line, then the content and
+// zero padding.
+func packObject(p string, content []byte) []byte {
+	return pad(append(fmt.Appendf(nil, "%s\n%s\n%d\n", objectMagic, p, len(content)), content...))
+}
+
+func unpackObject(data []byte) (string, []byte, error) {
+	parts := bytes.SplitN(data, []byte{'\n'}, 4)
+	if len(parts) != 4 || string(parts[0]) != objectMagic {
+		return "", nil, errors.New("not an object of this format version")
+	}
+	n, err := strconv.Atoi(string(parts[2]))
+	if err != nil || n < 0 || n > len(parts[3]) {
+		return "", nil, errors.New("object length is wrong")
+	}
+	if err := CheckPath(string(parts[1])); err != nil {
+		return "", nil, fmt.Errorf("invalid path %q: %v", parts[1], err)
+	}
+	return string(parts[1]), parts[3][:n], nil
+}
+
+// pad appends zeros up to the size bucket: whole KiB up to 64 KiB (at least
+// 1 KiB) and Padme above, which leaks O(log log n) bits of the length.
+func pad(b []byte) []byte { return append(b, make([]byte, paddedLength(len(b))-len(b))...) }
+
+func paddedLength(n int) int {
+	if n <= 64*1024 {
+		return max(1024, (n+1023)/1024*1024)
+	}
+	e := bits.Len(uint(n)) - 1
+	m := (1 << uint(e-bits.Len(uint(e)))) - 1
+	return (n + m) &^ m
+}
+
+// CheckPath validates a vault-relative path from the vault or from a
+// decrypted object: relative, NFC, no empty, "." or ".." segment, no segment
+// that starts with a dot or that a file system reads as a dot name or as
+// .git, no control characters, at most 255 bytes per segment.
+func CheckPath(p string) error {
+	switch {
+	case p == "" || !utf8.ValidString(p) || strings.ContainsAny(p, "\x00\\"):
+		return errors.New("empty, not UTF-8, or with a NUL or backslash")
+	case strings.HasPrefix(p, "/"):
+		return errors.New("absolute path")
+	case !norm.NFC.IsNormalString(p):
+		return errors.New("not in Unicode NFC form")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		// HFS+ ignores some invisible code points and NTFS trailing dots and
+		// spaces, so "‌.git" or "git~1" can name .git there.
+		visible := strings.Map(func(r rune) rune {
+			if r >= 0x200c && r <= 0x200f || r >= 0x202a && r <= 0x202e || r >= 0x206a && r <= 0x206f || r == 0xfeff {
+				return -1
+			}
+			return r
+		}, seg)
+		trimmed := strings.ToLower(strings.TrimRight(visible, ". "))
+		switch {
+		case strings.HasPrefix(visible, ".") || trimmed == "":
+			return fmt.Errorf("segment %q is empty or a dot name", seg)
+		case strings.HasPrefix(trimmed, "git~") && strings.Trim(trimmed[4:], "0123456789") == "":
+			return fmt.Errorf("segment %q names .git on some file systems", seg)
+		case len(seg) > 255:
+			return fmt.Errorf("segment %q is longer than 255 bytes", seg)
+		case strings.IndexFunc(seg, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0:
+			return errors.New("control character")
+		}
+	}
+	return nil
+}
+
+func encrypt(plain []byte, to ...age.Recipient) []byte {
 	var buf bytes.Buffer
-	w, err := age.Encrypt(&buf, recipients...)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := w.Write(plain); err != nil {
-		return nil, err
-	}
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	w, err := age.Encrypt(&buf, to...)
+	check(err)
+	w.Write(plain) // writes to a bytes.Buffer fail only as Close does
+	check(w.Close())
+	return buf.Bytes()
 }
 
-// maxPlain bounds what a single object may decrypt to.
-const maxPlain = maxFileBytes + 64*1024
-
-func decrypt(cipher []byte, id age.Identity) ([]byte, error) {
-	r, err := age.Decrypt(bytes.NewReader(cipher), id)
+func decrypt(cipher []byte, ids ...age.Identity) ([]byte, error) {
+	r, err := age.Decrypt(bytes.NewReader(cipher), ids...)
 	if err != nil {
 		return nil, err
 	}
-	out, err := io.ReadAll(io.LimitReader(r, maxPlain+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(out) > maxPlain {
-		return nil, errors.New("object decrypts to more than the size limit")
-	}
-	return out, nil
+	return io.ReadAll(io.LimitReader(r, int64(paddedLength(maxFileBytes+64*1024))))
 }
 
-// isNotRecipient reports whether a decryption failed because this machine's
-// key is not among the file's recipients.
-func isNotRecipient(err error) bool {
-	var nm *age.NoIdentityMatchError
-	return errors.As(err, &nm)
+// opens reports whether id can open cipher, reading only its header.
+func opens(cipher []byte, id age.Identity) bool {
+	_, err := age.Decrypt(bytes.NewReader(cipher), id)
+	return err == nil
+}
+
+func sha(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }

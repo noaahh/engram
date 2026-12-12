@@ -20,7 +20,7 @@ Set `ENGRAM_GIT_SYNC=1` when the vault is a git repository. Everyone runs engram
 
 ### With a team, through an encrypted remote
 
-Set `ENGRAM_CRYPT_SYNC=1` instead of `ENGRAM_GIT_SYNC` when the notes must stay encrypted on the git host. Each machine keeps an ordinary plaintext vault; engram keeps a bare repository of age-encrypted objects in `<vault>/.engram-crypt` and syncs that with the remote. The host sees random object names, padded sizes and neutral commits, never note text, file names or folders. The vault itself does not need to be a git repository.
+Set `ENGRAM_CRYPT_SYNC=1` instead of `ENGRAM_GIT_SYNC` when the notes must stay encrypted on the git host. Each machine keeps an ordinary plaintext vault; engram keeps a git repository of age-encrypted files in `<vault>/.engram-crypt`, mirrors the vault into it and syncs it with the remote. The host sees keyed-hash file names, padded sizes and neutral commits, never note text, file names or folders. The vault itself does not need to be a git repository.
 
 ```sh
 engram crypt keygen --label alice-laptop                 # once per machine; prints the add command
@@ -31,12 +31,15 @@ engram crypt members
 engram crypt remove bob-desktop                          # then revoke their access on the git host
 engram crypt reencrypt
 engram crypt sync
+engram crypt log Notes/Plan.md                           # commits that changed a note
+engram crypt show <commit> Notes/Plan.md                 # a note as of a commit
 ```
 
 - It is for a team that agrees to share a private repository. Everyone with write access is trusted; the protection is against whoever can read the repository without a member key, such as the host or a leaked clone. Tampering or rollback by anyone with write access, malicious members and what a removed member already synced are out of scope.
-- Every person or machine has its own post-quantum age key in `~/.config/engram/age-identity.txt` (mode 0600). Files and the member list are encrypted to every current member; `add` and `remove` re-encrypt everything in one commit.
-- Merging works per file, as with plain git sync: different notes never conflict, edits beat deletes, and a real conflict keeps the remote version at the path and yours as `<name>.conflict-<timestamp>.md`. Concurrent member changes merge too: additions are united and removals win.
-- A file this machine cannot write (a symlinked folder, a name the file system cannot hold) waits with a warning and is never published as deleted; the rest syncs.
+- Every person or machine has its own post-quantum age key in `~/.config/engram/age-identity.txt` (mode 0600). Notes are encrypted to a vault key that every member holds a copy of. `add` re-encrypts nothing; `remove` rotates the vault key and re-encrypts every current note in one commit. Earlier versions in the history stay under the key they were written with.
+- Git merges the encrypted files, one per note, deciding conflicts on the decrypted text: different notes never conflict, edits beat deletes, a re-encryption is no edit, and a real conflict keeps the remote version at the path and yours as `<name>.conflict-<timestamp>.md`. Concurrent member changes merge too: additions are united and removals win.
+- A file this machine cannot write (a symlinked folder, a name the file system already holds as another file) is skipped with a warning, retried on every sync and never published as deleted; the rest syncs.
+- Versions sync replaced or deleted stay in the encrypted history; `engram crypt log` and `engram crypt show` get them back.
 - Without a usable key nothing is synced and nothing falls back to plaintext. Writes stay in the vault and go out once the key is back.
 
 The threat model, formats, merge rules and the few conditions that stop a sync are in [`encrypted-sync.md`](encrypted-sync.md).
@@ -150,5 +153,5 @@ All settings are environment variables. Only `ENGRAM_VAULT` is required.
 | `ENGRAM_GIT_REMOTE` | `origin` | Remote to sync with |
 | `ENGRAM_GIT_BRANCH` | current branch, `main` for encrypted sync | Branch to sync |
 | `ENGRAM_GIT_PULL_INTERVAL` | `300` | Seconds between background syncs, plain or encrypted; `0` disables them |
-| `ENGRAM_GIT_AUTHOR_NAME` | git config | Author of sync commits |
-| `ENGRAM_GIT_AUTHOR_EMAIL` | git config | Email of sync commits |
+| `ENGRAM_GIT_AUTHOR_NAME` | git config | Author of plain git sync commits; encrypted sync commits are always `engram <engram@invalid>` |
+| `ENGRAM_GIT_AUTHOR_EMAIL` | git config | Email of plain git sync commits |
