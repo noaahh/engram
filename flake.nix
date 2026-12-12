@@ -20,7 +20,7 @@
           pname = "engram";
           inherit version;
           src = self;
-          vendorHash = "sha256-Eu+FwNSw+y/q8WiziSH3lVYy/8sH6ZrJDrqQ1qHA/hw=";
+          vendorHash = "sha256-woYAg/Y4dPrKlXkebt4g6Uhujg3aw6H8yoJhs3apN4k=";
           env.CGO_ENABLED = "0";
           ldflags = [
             "-s"
