@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.engram.server</string>
+
+    <!-- Shared local HTTP instance of engram for coding agents on macOS.
+         __ENGRAM_BIN__ is the absolute path of the engram binary, for example
+         __HOME__/go/bin/engram after go install, or the result of nix build.
+         Replace __ENGRAM_BIN__, __VAULT__, and __HOME__ before copying to
+         ~/Library/LaunchAgents/io.engram.server.plist, then load with:
+           launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.engram.server.plist
+    -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__ENGRAM_BIN__</string>
+        <string>--http</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>__HOME__/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>ENGRAM_VAULT</key>
+        <string>__VAULT__</string>
+        <key>ENGRAM_MCP_HOST</key>
+        <string>127.0.0.1</string>
+        <key>ENGRAM_MCP_PORT</key>
+        <string>8766</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/engram.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/engram.log</string>
+</dict>
+</plist>

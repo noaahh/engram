@@ -1,0 +1,5 @@
+/engram
+/result
+/dist/
+*.test
+*.out

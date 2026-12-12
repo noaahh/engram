@@ -1,0 +1,38 @@
+# Systemd user unit for a shared HTTP instance of engram on Linux.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp systemd/engram.service ~/.config/systemd/user/engram.service
+#   # Edit ENGRAM_VAULT and ExecStart to match your environment. ExecStart
+#   # points at the binary from go install; use the nix build path otherwise.
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now engram
+#   # Optional: keep running after logout on a headless server:
+#   sudo loginctl enable-linger "$USER"
+
+[Unit]
+Description=engram MCP memory server
+After=network-online.target
+
+[Service]
+Environment=PATH=%h/.bun/bin:%h/.local/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
+Environment=ENGRAM_VAULT=%h/vault
+Environment=ENGRAM_MCP_HOST=127.0.0.1
+Environment=ENGRAM_MCP_PORT=8766
+# Set to 0 on CPU-only machines to skip qmd's LLM reranker:
+# Environment=ENGRAM_QMD_RERANK=0
+# For remote access behind a TLS reverse proxy, uncomment and set a strong token:
+# Environment=ENGRAM_MCP_HOST=0.0.0.0
+# Environment=ENGRAM_ALLOW_REMOTE=1
+# Environment=ENGRAM_AUTH_TOKEN=replace-with-a-long-random-token
+# For team vaults backed by git:
+# Environment=ENGRAM_GIT_SYNC=1
+
+ExecStart=%h/go/bin/engram --http
+# engram exits 128+signal after a clean shutdown on SIGTERM or SIGHUP.
+SuccessExitStatus=143 129
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
