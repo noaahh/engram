@@ -47,6 +47,17 @@ url = "http://127.0.0.1:8766/mcp"
 
 Agents now have ten `memory_*` tools, among them `memory_context` to recall what is known about a task, `memory_edit` and `memory_save` to write, and `memory_append_daily` to log.
 
+## Keep the pages agents make
+
+Agents also write reports, dashboards and mockups as HTML. With a folder for them, engram publishes each one at a stable URL, keeps every version and writes a note about it, so `memory_search` finds the page and the reason it exists.
+
+```sh
+ENGRAM_ARTIFACTS_DIR=~/.local/share/engram/artifacts engram --http
+# gallery on http://127.0.0.1:8767
+```
+
+Agents get `artifact_publish` and `artifact_get`. Pages run in a sandbox without network access, on a port of their own. That port has no login, so keep it on loopback or inside a private network; [`docs/reference.md`](docs/reference.md#artifacts) shows how to open it to a tailnet.
+
 ## Share it with a team
 
 Everyone runs engram against their own copy of the vault and a git remote holds the shared state.

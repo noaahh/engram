@@ -249,15 +249,29 @@ func (s *Server) RunHTTP(logw io.Writer) error {
 	if err != nil {
 		return err
 	}
+	pages, err := s.listenArtifacts()
+	if err != nil {
+		ln.Close()
+		return err
+	}
 	s.Start(false)
 	logger := log.New(logw, "engram: ", log.LstdFlags)
 	logger.Printf("serving streamable HTTP on http://%s%s", ln.Addr(), MCPPath)
 	srv := newHTTPServer(handler, logger)
-	served := make(chan error, 1)
+	served := make(chan error, 2)
 	go func() { served <- srv.Serve(ln) }()
+	// A server of its own, because pages must not share an origin with /mcp.
+	var pageSrv *http.Server
+	if pages != nil {
+		logger.Printf("serving artifacts on http://%s, opened as %s", pages.Addr(), s.Config.ArtifactsURL)
+		pageSrv = newHTTPServer(s.artifactHandler(), logger)
+		defer pageSrv.Close() // nothing to drain: it only answers reads
+		go func() { served <- pageSrv.Serve(pages) }()
+	}
 
 	select {
 	case err := <-served:
+		srv.Close()
 		s.Stop()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil

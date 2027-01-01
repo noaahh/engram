@@ -4,7 +4,9 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -80,7 +82,22 @@ type Config struct {
 	MaxAttachmentBytes int
 	// AttachRoots are the folders memory_attach may copy from; empty disables it.
 	AttachRoots []string
+
+	// ArtifactsDir holds published web pages, outside the vault; empty turns
+	// artifacts off.
+	ArtifactsDir     string
+	ArtifactsHost    string
+	ArtifactsPort    int
+	ArtifactsURL     string // base URL people open, without a trailing slash
+	MaxArtifactBytes int    // largest version, all files together
 }
+
+// ArtifactsNotesDir is the vault folder for the notes that describe artifacts.
+const ArtifactsNotesDir = "Artifacts"
+
+// ArtifactsEnabled reports whether this server publishes and serves artifacts.
+// A stdio server runs once per agent session, and those cannot share a port.
+func (c *Config) ArtifactsEnabled() bool { return c.ArtifactsDir != "" && c.MCPTransport == "http" }
 
 // Defaults returns a configuration with every default filled in except the vault.
 func Defaults() Config {
@@ -108,6 +125,9 @@ func Defaults() Config {
 		CryptIdentity:       DefaultCryptIdentity,
 		MaxNoteBytes:        512 * 1024,
 		MaxAttachmentBytes:  4 * 1024 * 1024,
+		ArtifactsHost:       "127.0.0.1",
+		ArtifactsPort:       8767,
+		MaxArtifactBytes:    32 * 1024 * 1024,
 	}
 }
 
@@ -131,6 +151,12 @@ func (c *Config) Normalize() {
 		roots = append(roots, fsutil.Resolve(fsutil.ExpandUser(r)))
 	}
 	c.AttachRoots = roots
+	if c.ArtifactsDir != "" {
+		c.ArtifactsDir = fsutil.Resolve(fsutil.ExpandUser(c.ArtifactsDir))
+		if c.ArtifactsURL == "" {
+			c.ArtifactsURL = "http://" + net.JoinHostPort(strings.Trim(c.ArtifactsHost, "[]"), strconv.Itoa(c.ArtifactsPort))
+		}
+	}
 	if c.Instructions == "" {
 		c.Instructions = DefaultInstructions(c.ServerName, c.SchemaFile)
 	}
@@ -378,6 +404,20 @@ func Load(getenv func(string) (string, bool), ov Overrides) (*Config, error) {
 	if c.AttachRoots, err = parseAttachRoots(get("ENGRAM_ATTACH_ROOTS")); err != nil {
 		return nil, err
 	}
+	c.ArtifactsDir = textutil.Strip(get("ENGRAM_ARTIFACTS_DIR"))
+	c.ArtifactsHost = orDefault(get("ENGRAM_ARTIFACTS_HOST"), c.ArtifactsHost)
+	if c.ArtifactsPort, err = parseInt(getenv, "ENGRAM_ARTIFACTS_PORT", c.ArtifactsPort, 1); err != nil {
+		return nil, err
+	}
+	c.ArtifactsURL = strings.TrimSuffix(textutil.Strip(get("ENGRAM_ARTIFACTS_URL")), "/")
+	if c.MaxArtifactBytes, err = parseInt(getenv, "ENGRAM_MAX_ARTIFACT_BYTES", c.MaxArtifactBytes, 1024); err != nil {
+		return nil, err
+	}
+	if c.ArtifactsDir != "" {
+		if err := c.validateArtifacts(); err != nil {
+			return nil, err
+		}
+	}
 	c.Normalize()
 	if c.CryptSync {
 		if err := c.ValidateCryptDir(); err != nil {
@@ -404,6 +444,34 @@ func (c *Config) ValidateCryptDir() error {
 		}
 	}
 	return errorf("ENGRAM_CRYPT_DIR inside the vault must be under a folder starting with a dot, got %s", textutil.Repr(c.CryptDir))
+}
+
+// validateArtifacts checks the artifact settings as given, before Normalize
+// fills in the URL.
+func (c *Config) validateArtifacts() error {
+	dir := fsutil.ExpandUser(c.ArtifactsDir)
+	if !filepath.IsAbs(dir) {
+		return errorf("ENGRAM_ARTIFACTS_DIR must be an absolute path, got %s", textutil.Repr(c.ArtifactsDir))
+	}
+	dir, vault := fsutil.Resolve(dir), fsutil.Resolve(fsutil.ExpandUser(c.Vault))
+	if fsutil.IsRelativeTo(dir, vault) || fsutil.IsRelativeTo(vault, dir) {
+		return errorf("ENGRAM_ARTIFACTS_DIR must be outside the vault, so that pages do not sync with the notes")
+	}
+	if contains(c.SkipDirs, ArtifactsNotesDir) {
+		return errorf("ENGRAM_SKIP_DIRS must not hold %s while ENGRAM_ARTIFACTS_DIR is set; the notes about artifacts go there", ArtifactsNotesDir)
+	}
+	if c.ArtifactsURL != "" {
+		u, err := url.Parse(c.ArtifactsURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			c.ArtifactsURL != u.Scheme+"://"+u.Host {
+			return errorf("ENGRAM_ARTIFACTS_URL must be like https://host or http://host:port, got %s", textutil.Repr(c.ArtifactsURL))
+		}
+	}
+	if !IsLoopbackHost(c.ArtifactsHost) && (!c.AllowRemote || c.ArtifactsURL == "") {
+		return errorf("refusing to serve artifacts on non-loopback host %s; the pages have no login, so this needs "+
+			"ENGRAM_ALLOW_REMOTE=1 and ENGRAM_ARTIFACTS_URL", textutil.Repr(c.ArtifactsHost))
+	}
+	return nil
 }
 
 // FromEnviron adapts os.LookupEnv for Load.

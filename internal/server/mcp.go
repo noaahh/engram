@@ -147,8 +147,24 @@ func (s *Server) registerTools() {
 		func(_ context.Context, _ *mcp.CallToolRequest, a doctorArgs) (string, error) {
 			return s.MemoryDoctor(a.Fix)
 		})
+	if s.Artifacts != nil {
+		addTool(s, "artifact_get", "Read a published web page: its URL, note, versions and files, or with file the "+
+			"source, line-numbered. Find artifacts with memory_search.", readHints,
+			func(_ context.Context, _ *mcp.CallToolRequest, a artifactGetArgs) (string, error) {
+				return s.ArtifactGet(a)
+			})
+	}
 	if cfg.ReadOnly {
 		return
+	}
+	if s.Artifacts != nil {
+		addTool(s, "artifact_publish", "Publish an HTML page at a stable URL and describe it in a searchable note. "+
+			"Pass slug and base_version to publish a new version of an existing one. Pages run sandboxed: no network "+
+			"requests, no localStorage, no ES module files; libraries only from cdnjs, jsdelivr or unpkg. "+
+			"Self-contained HTML works best.", writeHints,
+			func(_ context.Context, _ *mcp.CallToolRequest, a artifactPublishArgs) (string, error) {
+				return s.ArtifactPublish(a)
+			})
 	}
 	addTool(s, "memory_edit", "Replace exact text in a note: old/new for one change, or edits=[{old, new, "+
 		"replace_all}] for several at once.", writeHints,

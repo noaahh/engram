@@ -1,0 +1,54 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{.}}</title>
+<style>{{style}}</style>
+</head>{{end}}
+
+{{define "gallery"}}{{template "head" "Artifacts"}}
+<body>
+<main>
+<header>
+<h1>Artifacts <small>{{.Total}}</small></h1>
+<form action="/" role="search">
+<input type="search" name="q" value="{{.Q}}" placeholder="Search title or source" aria-label="Search artifacts">
+<button>Search</button>
+</form>
+</header>
+{{range .Warnings}}<p class="notice">{{.}}</p>{{end}}
+{{if .List}}<ul>
+{{range .List}}{{$v := .Live}}<li><a href="/a/{{.Slug}}">
+<strong>{{.Title}}</strong>
+<span><time datetime="{{$v.Created.Format "2006-01-02T15:04:05Z07:00"}}">{{ago $v.Created}}</time> · v{{$v.N}} · {{size $v.Bytes}}</span>
+{{with .Source}}<span class="source">{{.}}</span>{{end}}
+</a></li>
+{{end}}</ul>
+{{else if .Q}}<p class="empty">Nothing matches “{{.Q}}”. <a href="/">Show all</a></p>
+{{else if not .Total}}<p class="empty">Nothing published yet. An agent publishes a page with <code>artifact_publish</code>.</p>{{end}}
+</main>
+</body>
+</html>{{end}}
+
+{{define "viewer"}}{{template "head" .A.Title}}
+<body class="viewer">
+<nav>
+<a class="back" href="/">Artifacts</a>
+<h1>{{.A.Title}}</h1>
+<details>
+<summary>v{{.V.N}}</summary>
+<div>
+{{with .A.Note}}<p>Note: {{.}}</p>{{end}}
+{{with .A.Source}}<p>Source: {{.}}</p>{{end}}
+<ol reversed>
+{{range .Versions}}<li><a href="/a/{{$.A.Slug}}?v={{.N}}"{{if eq .N $.V.N}} aria-current="page"{{end}}>v{{.N}} <span>{{ago .Created}} · {{size .Bytes}}</span></a></li>
+{{end}}</ol>
+</div>
+</details>
+</nav>
+{{if .Old}}<p class="notice">This is an older version. <a href="/a/{{.A.Slug}}">Open the latest</a></p>{{end}}
+<iframe src="/raw/{{.A.Slug}}/{{.V.N}}/" title="{{.A.Title}}" sandbox="{{.Sandbox}}" allow="fullscreen; clipboard-write"></iframe>
+</body>
+</html>{{end}}
