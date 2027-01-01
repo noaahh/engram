@@ -1,0 +1,53 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{.}}</title>
+<style>{{style}}</style>
+</head>{{end}}
+
+{{define "gallery"}}{{template "head" "Artifacts"}}
+<body>
+<header>
+<a class="brand" href="/">engram</a>
+<form action="/" role="search">
+<input type="search" name="q" value="{{.Q}}" placeholder="Search artifacts" aria-label="Search artifacts">
+</form>
+</header>
+<main>
+<h1>Artifacts <span>{{if .Q}}{{len .List}} of {{end}}{{.Total}}</span></h1>
+{{with .Unreadable}}<p class="notice">{{.}} artifact{{if gt . 1}}s{{end}} cannot be read; <code>memory_doctor</code> says why.</p>{{end}}
+{{if .List}}<ul>
+{{range .List}}{{$v := .Live}}<li><a href="/a/{{.Slug}}">
+{{if .Thumb}}<img src="/thumb/{{.Slug}}/{{$v.N}}" alt="" width="600" height="450" loading="lazy">{{else}}<i></i>{{end}}
+<strong>{{.Title}}</strong>
+<span class="by">{{with .Source}}<span>{{.}}</span>{{end}}<time datetime="{{$v.Created.Format "2006-01-02T15:04:05Z07:00"}}">{{ago $v.Created}}</time></span>
+<span>{{size $v.Bytes}}{{if gt $v.N 1}} · v{{$v.N}}{{end}}</span>
+</a></li>
+{{end}}</ul>
+{{else if .Q}}<p class="empty">Nothing matches “{{.Q}}”. <a href="/">Show all</a></p>
+{{else if not .Total}}<p class="empty">Nothing published yet. An agent publishes a page with <code>artifact_publish</code>.</p>{{end}}
+</main>
+</body>
+</html>{{end}}
+
+{{define "viewer"}}{{template "head" .A.Title}}
+<body class="viewer">
+{{if not .Bare}}<nav>
+<a class="back" href="/">Artifacts</a>
+<h1>{{.A.Title}}</h1>
+<button popovertarget="versions" aria-label="Version {{.V.N}}, details">v{{.V.N}} ▾</button>
+<div id="versions" popover>
+{{with .A.Note}}<p>Note: {{.}}</p>{{end}}
+{{with .A.Source}}<p>Source: {{.}}</p>{{end}}
+<ol reversed>
+{{range .Versions}}<li><a href="/a/{{$.A.Slug}}?v={{.N}}"{{if eq .N $.V.N}} aria-current="page"{{end}}>v{{.N}} <span>{{ago .Created}} · {{size .Bytes}}</span></a></li>
+{{end}}</ol>
+</div>
+</nav>
+{{if .Old}}<p class="notice">This is an older version. <a href="/a/{{.A.Slug}}">Open the latest</a></p>{{end}}{{end}}
+<iframe src="/raw/{{.A.Slug}}/{{.V.N}}/" title="{{.A.Title}}" sandbox="{{.Sandbox}}" allow="fullscreen; clipboard-write"></iframe>
+</body>
+</html>{{end}}

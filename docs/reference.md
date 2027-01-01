@@ -100,6 +100,42 @@ Notes are also available as `memory://<relative-path>` resources.
 - Every write goes to a temporary file that is synced and moved into place, keeping the file's permissions and line endings, and a batch of edits is validated in full before the first byte is written.
 - Overwriting an existing note needs the `sha256` that `memory_get` returned, so two agents cannot silently overwrite each other.
 
+## Artifacts
+
+An artifact is a web page an agent published: an `index.html`, alone or with the files it loads. Set `ENGRAM_ARTIFACTS_DIR` and run the HTTP transport to turn them on. A stdio server runs once per session and leaves them off.
+
+| Tool | Writes | What it does |
+| --- | --- | --- |
+| `artifact_publish` | yes | Publishes a page from `html` or from a `path` inside `ENGRAM_ATTACH_ROOTS`; with `slug` and `base_version`, the next version of an existing one |
+| `artifact_get` | no | Returns URL, note, versions and files, or the source of one file |
+
+- Each artifact has a note in `Artifacts/`, which is what search finds. Its body is the summary the agent gave. engram keeps `artifact`, `url`, `version` and `source` in its frontmatter current and leaves the rest alone, and finds the note again after you rename or move it.
+- Versions are numbered, never change and are never pruned. Publishing over anything but the live version is refused, so two agents cannot silently overwrite each other.
+- The pages are plain files in `<dir>/<slug>/<version>/`, outside the vault, so no sync carries them. Back the folder up yourself. Exactly one engram process may own it.
+- With `ENGRAM_ARTIFACTS_BROWSER` the gallery shows a picture of each page, drawn once per version in the background. The browser opens the page in the same sandbox a reader gets.
+- Text files are checked for secrets like notes are. Hidden files, symlinks and `node_modules` are refused. A version may have 1000 files and 32 MB, and a single text file 8 MB.
+
+### What a page can do
+
+Pages are code nobody reviewed, so they run in a sandboxed frame with an origin of their own, on a port that serves nothing else.
+
+- Scripts and styles work inline, from the page's own files, and from cdnjs, jsdelivr and unpkg. Google Fonts work too.
+- A page is not offline: whoever opens it may load those libraries and fonts from their public hosts. Everything else is blocked, requests for the page's own files included: `fetch`, WebSocket and ES module files do not work. Put data into the page.
+- `localStorage`, cookies and form submission do not work.
+- Links open in a new tab with `target="_blank"`. A link someone clicks can carry data out of the page; nothing prevents that.
+
+### Open it to your tailnet
+
+The pages have no login: whoever reaches the port can read every artifact. By default that is this machine only. To open it to a tailnet with HTTPS, keep the loopback address, tell engram the public name and let Tailscale forward to it:
+
+```sh
+ENGRAM_ARTIFACTS_DIR=~/.local/share/engram/artifacts \
+ENGRAM_ARTIFACTS_URL=https://box.example.ts.net:8768 engram --http
+tailscale serve --bg --https=8768 http://127.0.0.1:8768
+```
+
+Requests are answered for the host name in `ENGRAM_ARTIFACTS_URL`, the address engram listens on and the loopback names, on any port. Every other host name is refused. Prefer HTTPS: over plain HTTP browsers do not say whether a page was opened inside the viewer, so a page opened by its raw address could then send its content elsewhere by navigating there. Inside the viewer that is always blocked.
+
 ## Search backend
 
 With `ENGRAM_QMD_BACKEND=auto`, the default, engram starts `qmd --index <name> mcp --http` on a loopback port, supervises it, and stops it on exit. The embedding and reranking models stay in memory between queries, which is where most of the time goes when the CLI is started per query. If that process is unavailable, engram falls back to the `qmd` CLI and returns the same output.
@@ -128,7 +164,12 @@ All settings are environment variables. Only `ENGRAM_VAULT` is required.
 | `ENGRAM_SKIP_DIRS` | `Attachments,.obsidian,.git,.trash` | Folders ignored when scanning notes |
 | `ENGRAM_MAX_NOTE_BYTES` | `524288` | Largest note |
 | `ENGRAM_MAX_ATTACHMENT_BYTES` | `4194304` | Largest attachment |
-| `ENGRAM_ATTACH_ROOTS` | unset | Comma-separated absolute folders `memory_attach` may copy from; unset leaves the tool out |
+| `ENGRAM_ATTACH_ROOTS` | unset | Comma-separated absolute folders `memory_attach` may copy from and `artifact_publish` may read; unset leaves `memory_attach` out |
+| `ENGRAM_ARTIFACTS_DIR` | unset | Absolute folder for published pages, outside the vault; unset turns artifacts off |
+| `ENGRAM_ARTIFACTS_HOST` | `127.0.0.1` | Address the pages are served on; anything but loopback needs `ENGRAM_ALLOW_REMOTE=1` and `ENGRAM_ARTIFACTS_URL` |
+| `ENGRAM_ARTIFACTS_PORT` | `8768` | Port the pages are served on |
+| `ENGRAM_ARTIFACTS_URL` | from host and port | Base URL people open, such as `https://host:port` |
+| `ENGRAM_ARTIFACTS_BROWSER` | unset | Chromium or Chrome executable that draws the gallery's previews; unset shows plain tiles |
 | `ENGRAM_MCP_TRANSPORT` | `stdio` | `stdio` or `http`; `--http` selects the latter |
 | `ENGRAM_MCP_HOST` | `127.0.0.1` | Address the HTTP server listens on |
 | `ENGRAM_MCP_PORT` | `8766` | Port the HTTP server listens on |

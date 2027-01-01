@@ -19,6 +19,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/noaahh/engram/internal/artifact"
 	"github.com/noaahh/engram/internal/config"
 	"github.com/noaahh/engram/internal/cryptsync"
 	"github.com/noaahh/engram/internal/fsutil"
@@ -62,12 +63,17 @@ type Server struct {
 	Vault  *vault.Vault
 	Search *search.Backend
 	Sync   vaultsync.Syncer
-	MCP    *mcp.Server
+	// Artifacts is nil unless this server publishes and serves artifacts.
+	Artifacts *artifact.Store
+	MCP       *mcp.Server
 	// Logger receives what the server reports on its own, such as a panic
 	// recovered in a request handler. It writes to stderr.
 	Logger *log.Logger
 
 	vaultLock sync.Mutex
+
+	artifactsErr error         // why Artifacts could not be opened
+	previewDue   chan struct{} // wakes the preview worker after a publish
 
 	startupCode string
 	codeDigest  func() string
@@ -89,6 +95,7 @@ func New(cfg *config.Config) *Server {
 		codeDigest:    executableDigest,
 		resources:     map[string]bool{},
 		resourceByURI: map[string]int{},
+		previewDue:    make(chan struct{}, 1),
 	}
 	if cfg.CryptSync {
 		s.Sync = cryptsync.New(cfg, &s.vaultLock, s.handlePullChanged)
@@ -96,8 +103,20 @@ func New(cfg *config.Config) *Server {
 		s.Sync = gitsync.New(cfg, &s.vaultLock, s.handlePullChanged)
 	}
 	s.startupCode = s.codeDigest()
+	instructions := cfg.Instructions
+	if cfg.ArtifactsEnabled() {
+		store, err := artifact.Open(cfg.ArtifactsDir, maxArtifactBytes)
+		if err != nil {
+			s.artifactsErr = err
+		} else {
+			s.Artifacts = store
+			if !cfg.ReadOnly {
+				instructions += artifactInstructions
+			}
+		}
+	}
 	s.MCP = mcp.NewServer(&mcp.Implementation{Name: cfg.ServerName, Version: version.Version}, &mcp.ServerOptions{
-		Instructions: cfg.Instructions,
+		Instructions: instructions,
 		// The capabilities the Python version declared: tools, resources and an
 		// empty prompt list, none of them sending list_changed.
 		Capabilities: &mcp.ServerCapabilities{
@@ -1156,5 +1175,6 @@ func (s *Server) MemoryDoctor(fix bool) (string, error) {
 	}
 	lines = append(lines, s.Search.DoctorLines(fix)...)
 	lines = append(lines, s.Sync.DoctorLines(fix)...)
+	lines = append(lines, s.artifactDoctorLines()...)
 	return strings.Join(lines, "\n"), nil
 }

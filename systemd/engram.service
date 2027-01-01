@@ -27,6 +27,9 @@ Environment=ENGRAM_MCP_PORT=8766
 # Environment=ENGRAM_AUTH_TOKEN=replace-with-a-long-random-token
 # For team vaults backed by git:
 # Environment=ENGRAM_GIT_SYNC=1
+# To publish web pages agents make, on port 8768:
+# Environment=ENGRAM_ARTIFACTS_DIR=%h/.local/share/engram/artifacts
+# Environment=ENGRAM_ARTIFACTS_BROWSER=/usr/bin/chromium
 
 ExecStart=%h/go/bin/engram --http
 # engram exits 128+signal after a clean shutdown on SIGTERM or SIGHUP.
