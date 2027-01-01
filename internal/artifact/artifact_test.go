@@ -35,7 +35,7 @@ func create(t *testing.T, s *Store, title, text string) *Artifact {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := s.Create(slug, Meta{Title: title}, page(text))
+	a, err := s.Publish(slug, 0, Meta{Title: title}, page(text))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,10 +48,10 @@ func TestVersionsAreKept(t *testing.T) {
 	if !strings.HasPrefix(a.Slug, "zurich-ubersicht-") {
 		t.Fatalf("slug %q", a.Slug)
 	}
-	if _, err := s.Update(a.Slug, 1, Meta{Title: "New"}, append(page("two"), File{"css/a.css", []byte("x")})); err != nil {
+	if _, err := s.Publish(a.Slug, 1, Meta{Title: "New"}, append(page("two"), File{"css/a.css", []byte("x")})); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.Update(a.Slug, 1, Meta{Title: "Stale"}, page("three"))
+	_, err := s.Publish(a.Slug, 1, Meta{Title: "Stale"}, page("three"))
 	wantErr(t, err, "which is 2")
 	got, err := s.Get(a.Slug)
 	if err != nil || got.Title != "New" || got.Live().N != 2 || got.Live().Bytes != 4 {
@@ -83,19 +83,23 @@ func TestFileAndMetaGuards(t *testing.T) {
 		"secret":      {page("AKIA" + "IOSFODNN7EXAMPLE"), "index.html: content matches secret"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := s.Create("x-1", Meta{Title: "X"}, c.files)
+			err := s.CheckFiles(c.files)
 			wantErr(t, err, c.want)
+			if name != "secret" {
+				_, err = s.Publish("x-1", 0, Meta{Title: "X"}, c.files)
+				wantErr(t, err, c.want)
+			}
 		})
 	}
 	for _, slug := range []string{"", "..", "a/b", "A", "-a", strings.Repeat("a", 81)} {
-		_, err := s.Create(slug, Meta{Title: "X"}, page(""))
+		_, err := s.Publish(slug, 0, Meta{Title: "X"}, page(""))
 		wantErr(t, err, "not an artifact slug")
 		_, err = s.Get(slug)
 		wantErr(t, err, "not an artifact slug")
 	}
-	_, err := s.Create("x-1", Meta{}, page(""))
+	_, err := s.Publish("x-1", 0, Meta{}, page(""))
 	wantErr(t, err, "title is required")
-	_, err = s.Create("x-1", Meta{Title: "a\nb"}, page(""))
+	_, err = s.Publish("x-1", 0, Meta{Title: "a\nb"}, page(""))
 	wantErr(t, err, "single line")
 	if list, warnings, err := s.List(); len(list)+len(warnings) != 0 || err != nil {
 		t.Fatalf("refused publishes left something: %v %v %v", list, warnings, err)
@@ -108,7 +112,7 @@ func TestCrashLeftoversDoNotBlockPublishing(t *testing.T) {
 	orphan := filepath.Join(s.dir, a.Slug, "2")
 	os.MkdirAll(orphan, 0o755)
 	os.WriteFile(filepath.Join(orphan, "junk"), nil, 0o644)
-	if _, err := s.Update(a.Slug, 1, a.Meta, page("two")); err != nil {
+	if _, err := s.Publish(a.Slug, 1, a.Meta, page("two")); err != nil {
 		t.Fatal(err)
 	}
 	if fsutil.Exists(filepath.Join(orphan, "junk")) {
@@ -159,7 +163,7 @@ func TestConcurrentUpdatesHaveOneWinner(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, results[i] = s.Update(a.Slug, 1, a.Meta, page("two"))
+			_, results[i] = s.Publish(a.Slug, 1, a.Meta, page("two"))
 		}()
 	}
 	wg.Wait()

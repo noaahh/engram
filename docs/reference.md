@@ -113,7 +113,7 @@ An artifact is a web page an agent published: an `index.html`, alone or with the
 - Versions are numbered, never change and are never pruned. Publishing over anything but the live version is refused, so two agents cannot silently overwrite each other.
 - The pages are plain files in `<dir>/<slug>/<version>/`, outside the vault, so no sync carries them. Back the folder up yourself. Exactly one engram process may own it.
 - With `ENGRAM_ARTIFACTS_BROWSER` the gallery shows a picture of each page, drawn once per version in the background. The browser opens the page in the same sandbox a reader gets.
-- Text files are checked for secrets like notes are. Hidden files, symlinks and `node_modules` are refused.
+- Text files are checked for secrets like notes are. Hidden files, symlinks and `node_modules` are refused. A version may have 1000 files and 32 MB, and a single text file 8 MB.
 
 ### What a page can do
 
@@ -170,7 +170,6 @@ All settings are environment variables. Only `ENGRAM_VAULT` is required.
 | `ENGRAM_ARTIFACTS_PORT` | `8768` | Port the pages are served on |
 | `ENGRAM_ARTIFACTS_URL` | from host and port | Base URL people open, such as `https://host:port` |
 | `ENGRAM_ARTIFACTS_BROWSER` | unset | Chromium or Chrome executable that draws the gallery's previews; unset shows plain tiles |
-| `ENGRAM_MAX_ARTIFACT_BYTES` | `33554432` | Largest version, all files together |
 | `ENGRAM_MCP_TRANSPORT` | `stdio` | `stdio` or `http`; `--http` selects the latter |
 | `ENGRAM_MCP_HOST` | `127.0.0.1` | Address the HTTP server listens on |
 | `ENGRAM_MCP_PORT` | `8766` | Port the HTTP server listens on |

@@ -20,11 +20,11 @@ func setup(t *testing.T) (http.Handler, string, string) {
 	}
 	meta := artifact.Meta{Title: "<b>Recs</b> report", Source: "thread 42", Note: "Artifacts/Recs.md"}
 	files := []artifact.File{{Path: "index.html", Data: []byte("first")}, {Path: "a.svg", Data: []byte("<svg/>")}}
-	if _, err := store.Create("recs-1", meta, files); err != nil {
+	if _, err := store.Publish("recs-1", 0, meta, files); err != nil {
 		t.Fatal(err)
 	}
 	files[0].Data = []byte("second")
-	if _, err := store.Update("recs-1", 1, meta, files); err != nil {
+	if _, err := store.Publish("recs-1", 1, meta, files); err != nil {
 		t.Fatal(err)
 	}
 	return Handler(store, []string{"localhost", "::1", "Box.ts.net"}), "/raw/recs-1/2/", dir
@@ -71,6 +71,10 @@ func TestRawFilesAreSandboxed(t *testing.T) {
 			t.Errorf("%q: same origin allowed", path)
 		}
 	}
+	etag := do(h, "GET", raw, "localhost").Header().Get("ETag")
+	if w := do(h, "GET", raw, "localhost", "If-None-Match", etag); w.Code != 304 {
+		t.Errorf("unchanged page: %d", w.Code)
+	}
 	w := do(h, "GET", raw, "localhost", "Sec-Fetch-Dest", "document")
 	if w.Code != 303 || w.Header().Get("Location") != "/a/recs-1?v=2" {
 		t.Errorf("top-level page: %d %q", w.Code, w.Header().Get("Location"))
@@ -108,7 +112,7 @@ func TestGalleryAndViewer(t *testing.T) {
 		t.Errorf("old version: %s", body)
 	}
 	os.MkdirAll(filepath.Join(dir, "broken"), 0o755)
-	if body := get("/"); !strings.Contains(body, "broken has no readable record") {
+	if body := get("/"); !strings.Contains(body, "1 artifact cannot be read") || strings.Contains(body, "broken") {
 		t.Errorf("a broken artifact is hidden: %s", body)
 	}
 	if w := do(h, "GET", "/a/broken", "localhost"); w.Code != 500 || strings.Contains(w.Body.String(), dir) {
@@ -141,8 +145,8 @@ func TestPreviews(t *testing.T) {
 	if body := do(h, "GET", "/", "localhost").Body.String(); strings.Contains(body, "<img") {
 		t.Error("the gallery links a preview that is not there")
 	}
-	os.WriteFile(filepath.Join(dir, "recs-1", "2.png"), []byte("png"), 0o644)
-	if w := do(h, "GET", "/thumb/recs-1/2", "localhost"); w.Code != 200 || w.Body.String() != "png" {
+	os.WriteFile(filepath.Join(dir, "recs-1", "2.webp"), []byte("image"), 0o644)
+	if w := do(h, "GET", "/thumb/recs-1/2", "localhost"); w.Code != 200 || w.Body.String() != "image" {
 		t.Errorf("preview: %d %q", w.Code, w.Body)
 	}
 	if body := do(h, "GET", "/", "localhost").Body.String(); !strings.Contains(body, `src="/thumb/recs-1/2"`) {

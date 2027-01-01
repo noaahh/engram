@@ -102,7 +102,7 @@ func (h *handler) gallery(w http.ResponseWriter, r *http.Request) {
 			list = append(list, card{a, h.store.HasThumb(a.Slug, a.Live().N)})
 		}
 	}
-	h.page(w, r, "gallery", map[string]any{"Q": q, "List": list, "Total": len(all), "Warnings": warnings})
+	h.page(w, r, "gallery", map[string]any{"Q": q, "List": list, "Total": len(all), "Unreadable": len(warnings)})
 }
 
 func (h *handler) viewer(w http.ResponseWriter, r *http.Request) {
@@ -129,16 +129,16 @@ func (h *handler) viewer(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) thumb(w http.ResponseWriter, r *http.Request) {
 	n, _ := strconv.Atoi(r.PathValue("n"))
-	png, err := h.store.Thumb(r.PathValue("slug"), n)
+	image, err := h.store.Thumb(r.PathValue("slug"), n)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Content-Type", "image/webp")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	w.Write(png)
+	w.Write(image)
 }
 
 func (h *handler) page(w http.ResponseWriter, r *http.Request, name string, data any) {
@@ -152,7 +152,7 @@ func (h *handler) page(w http.ResponseWriter, r *http.Request, name string, data
 	// another site with data in the URL.
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src "+styleHash+"; img-src "+self+"; frame-src "+self+
 		"; form-action "+self+"; base-uri 'none'; frame-ancestors 'none'")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write(buf.Bytes())
 }
@@ -199,7 +199,8 @@ func (h *handler) raw(w http.ResponseWriter, r *http.Request) {
 		"frame-ancestors " + self,
 	}, "; "))
 	w.Header().Set("Content-Type", kind)
-	w.Header().Set("Cache-Control", "private, max-age=3600") // a version never changes
+	w.Header().Set("Cache-Control", "private, max-age=3600") // a cached file keeps its old policy
+	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d"`, slug, n))  // a version never changes
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 }
 

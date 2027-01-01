@@ -44,9 +44,9 @@ func (s *Server) startPreviews(addr net.Addr) (stop func()) {
 				}
 				// Through the viewer, whose policy keeps the page from
 				// navigating away, without the viewer's own bar.
-				png, err := s.drawPreview(ctx, fmt.Sprintf("%s/a/%s?v=%d&bare", base, a.Slug, n))
+				image, err := s.drawPreview(ctx, fmt.Sprintf("%s/a/%s?v=%d&bare", base, a.Slug, n))
 				if err == nil {
-					err = s.Artifacts.SaveThumb(a.Slug, n, png)
+					err = s.Artifacts.SaveThumb(a.Slug, n, image)
 				}
 				if err != nil && ctx.Err() == nil {
 					failed[key] = true
@@ -71,8 +71,8 @@ func (s *Server) drawPreview(ctx context.Context, url string) ([]byte, error) {
 	defer os.RemoveAll(tmp)
 	ctx, cancel := context.WithTimeout(ctx, previewTimeout)
 	defer cancel()
-	out := filepath.Join(tmp, "preview.png")
-	// A 1200x900 page drawn at half size: 600x450, sharp on a phone.
+	out := filepath.Join(tmp, "preview.webp")
+	// Chromium takes the format from the file name. A 1200x900 page drawn at half size: 600x450, sharp on a phone.
 	cmd := exec.CommandContext(ctx, s.Config.ArtifactsBrowser, "--headless=new", "--disable-gpu", "--hide-scrollbars",
 		"--mute-audio", "--no-first-run", "--user-data-dir="+filepath.Join(tmp, "profile"),
 		"--window-size=1200,900", "--force-device-scale-factor=0.5", "--virtual-time-budget=5000", "--screenshot="+out, url)

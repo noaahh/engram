@@ -48,6 +48,9 @@ func deref(s *string) string {
 	return textutil.Strip(*s)
 }
 
+// maxArtifactBytes caps one version, all files together.
+const maxArtifactBytes = 32 << 20
+
 // ArtifactPublish publishes a page, as a new artifact or as the next version
 // of one, and writes the note that makes it searchable.
 func (s *Server) ArtifactPublish(a artifactPublishArgs) (string, error) {
@@ -69,7 +72,7 @@ func (s *Server) ArtifactPublish(a artifactPublishArgs) (string, error) {
 		files = []artifact.File{{Path: artifact.IndexName, Data: []byte(*a.HTML)}}
 	} else {
 		var err error
-		if files, err = artifact.Collect(deref(a.Path), s.Config.AttachRoots, s.Config.MaxArtifactBytes); err != nil {
+		if files, err = artifact.Collect(deref(a.Path), s.Config.AttachRoots, maxArtifactBytes); err != nil {
 			return "", err
 		}
 	}
@@ -88,9 +91,8 @@ func (s *Server) ArtifactPublish(a artifactPublishArgs) (string, error) {
 		if s.Sync.Enabled() {
 			warnings = append(warnings, s.Sync.PullLocked("pre-publish").Warnings...)
 		}
-		var old *artifact.Artifact
 		meta := artifact.Meta{Title: deref(a.Title), Source: deref(a.Source)}
-		next := 1
+		base := 0
 		var err error
 		if slug == "" {
 			if err := artifact.CheckMeta(meta); err != nil {
@@ -100,13 +102,14 @@ func (s *Server) ArtifactPublish(a artifactPublishArgs) (string, error) {
 				return err
 			}
 		} else {
-			if old, err = s.Artifacts.Get(slug); err != nil {
+			old, err := s.Artifacts.Get(slug)
+			if err != nil {
 				return err
 			}
 			if err := artifact.CheckBase(old, *a.BaseVersion); err != nil {
 				return err
 			}
-			next = old.Live().N + 1
+			base = *a.BaseVersion
 			if meta.Title == "" {
 				meta.Title = old.Title
 			}
@@ -115,17 +118,12 @@ func (s *Server) ArtifactPublish(a artifactPublishArgs) (string, error) {
 			}
 		}
 		// Everything that can be refused is refused before the page goes live.
-		note, text, err := s.artifactNote(slug, meta, next, summary)
+		note, text, err := s.artifactNote(slug, meta, base+1, summary)
 		if err != nil {
 			return err
 		}
 		meta.Note = s.Vault.Rel(note)
-		var published *artifact.Artifact
-		if old == nil {
-			published, err = s.Artifacts.Create(slug, meta, files)
-		} else {
-			published, err = s.Artifacts.Update(slug, *a.BaseVersion, meta, files)
-		}
+		published, err := s.Artifacts.Publish(slug, base, meta, files)
 		if err != nil {
 			return err
 		}

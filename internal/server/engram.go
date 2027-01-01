@@ -105,7 +105,7 @@ func New(cfg *config.Config) *Server {
 	s.startupCode = s.codeDigest()
 	instructions := cfg.Instructions
 	if cfg.ArtifactsEnabled() {
-		store, err := artifact.Open(cfg.ArtifactsDir, cfg.MaxArtifactBytes)
+		store, err := artifact.Open(cfg.ArtifactsDir, maxArtifactBytes)
 		if err != nil {
 			s.artifactsErr = err
 		} else {

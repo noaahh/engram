@@ -27,6 +27,7 @@ import (
 
 const (
 	maxFiles   = 1000
+	maxText    = 8 << 20 // the secret scan needs about 50 times a text's size in memory
 	maxSlug    = 80
 	maxMeta    = 200 // runes in a title, source or note path
 	stagingTag = ".staging-"
@@ -120,7 +121,27 @@ func checkPath(p string) error {
 }
 
 // CheckFiles validates a version's files: paths, size, secrets and index.html.
+// It reads every byte, which takes a while for large text.
 func (s *Store) CheckFiles(files []File) error {
+	if err := s.checkLayout(files); err != nil {
+		return err
+	}
+	for _, f := range files {
+		text, err := textutil.DecodeStrict(f.Data)
+		if err != nil {
+			continue // not text
+		}
+		if len(text) > maxText {
+			return vault.Errorf("%s: a text file may have at most %dMB", f.Path, maxText>>20)
+		}
+		if err := vault.CheckSecrets(text, nil); err != nil {
+			return vault.Errorf("%s: %v", f.Path, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) checkLayout(files []File) error {
 	if len(files) > maxFiles {
 		return vault.Errorf("more than %d files", maxFiles)
 	}
@@ -145,11 +166,6 @@ func (s *Store) CheckFiles(files []File) error {
 		if total += len(f.Data); total > s.maxBytes {
 			return tooBig(s.maxBytes)
 		}
-		if text, err := textutil.DecodeStrict(f.Data); err == nil {
-			if err := vault.CheckSecrets(text, nil); err != nil {
-				return vault.Errorf("%s: %v", f.Path, err)
-			}
-		}
 	}
 	for name := range names {
 		if folders[name] {
@@ -166,35 +182,36 @@ func tooBig(limit int) error {
 	return vault.Errorf("artifact is over the %dKB cap", limit/1024)
 }
 
-// Create publishes version 1 of a new artifact under a slug from NewSlug.
-func (s *Store) Create(slug string, meta Meta, files []File) (*Artifact, error) {
-	if err := s.check(slug, meta, files); err != nil {
+// Publish writes the next version of an artifact. base is the live version it
+// replaces, or 0 for a new artifact under a slug from NewSlug. Callers run
+// CheckFiles first, outside any lock; only its secret scan is not repeated here.
+func (s *Store) Publish(slug string, base int, meta Meta, files []File) (*Artifact, error) {
+	if err := checkSlug(slug); err != nil {
+		return nil, err
+	}
+	if err := CheckMeta(meta); err != nil {
+		return nil, err
+	}
+	if err := s.checkLayout(files); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dir := filepath.Join(s.dir, slug)
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return nil, vault.Errorf("artifact %s already exists", slug)
+	if base == 0 {
+		dir := filepath.Join(s.dir, slug)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				return nil, vault.Errorf("artifact %s already exists", slug)
+			}
+			return nil, err
 		}
-		return nil, err
+		a := &Artifact{Slug: slug, Meta: meta}
+		if err := s.publish(a, files); err != nil {
+			os.RemoveAll(dir) // this call made it, and nothing in it went live
+			return nil, err
+		}
+		return a, nil
 	}
-	a := &Artifact{Slug: slug, Meta: meta}
-	if err := s.publish(a, files); err != nil {
-		os.RemoveAll(dir) // this call made it, and nothing in it went live
-		return nil, err
-	}
-	return a, nil
-}
-
-// Update publishes the next version. base must be the live version number.
-func (s *Store) Update(slug string, base int, meta Meta, files []File) (*Artifact, error) {
-	if err := s.check(slug, meta, files); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	a, err := s.Get(slug)
 	if err != nil {
 		return nil, err
@@ -216,16 +233,6 @@ func CheckBase(a *Artifact, base int) error {
 			"read it with artifact_get before publishing over it", base, a.Slug, live)
 	}
 	return nil
-}
-
-func (s *Store) check(slug string, meta Meta, files []File) error {
-	if err := checkSlug(slug); err != nil {
-		return err
-	}
-	if err := CheckMeta(meta); err != nil {
-		return err
-	}
-	return s.CheckFiles(files)
 }
 
 // publish writes the next version of a and then its record. Only the record
@@ -340,11 +347,7 @@ func (s *Store) ReadFile(slug string, n int, path string) ([]byte, error) {
 
 // Thumb returns the preview image of a version.
 func (s *Store) Thumb(slug string, n int) ([]byte, error) {
-	a, err := s.Get(slug)
-	if err != nil {
-		return nil, err
-	}
-	if _, ok := a.Version(n); !ok || !s.HasThumb(slug, n) {
+	if checkSlug(slug) != nil || !s.HasThumb(slug, n) {
 		return nil, vault.NotFoundf("no preview")
 	}
 	return vault.ReadRegularFile(s.thumbPath(slug, n), -1)
@@ -354,13 +357,13 @@ func (s *Store) Thumb(slug string, n int) ([]byte, error) {
 func (s *Store) HasThumb(slug string, n int) bool { return fsutil.IsFile(s.thumbPath(slug, n)) }
 
 // SaveThumb stores the preview image of a version, next to its folder.
-func (s *Store) SaveThumb(slug string, n int, png []byte) error {
+func (s *Store) SaveThumb(slug string, n int, image []byte) error {
 	if err := checkSlug(slug); err != nil {
 		return err
 	}
-	return fsutil.AtomicWrite(s.thumbPath(slug, n), png)
+	return fsutil.AtomicWrite(s.thumbPath(slug, n), image)
 }
 
 func (s *Store) thumbPath(slug string, n int) string {
-	return filepath.Join(s.dir, slug, strconv.Itoa(n)+".png")
+	return filepath.Join(s.dir, slug, strconv.Itoa(n)+".webp")
 }
