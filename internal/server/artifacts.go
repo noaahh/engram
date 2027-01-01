@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/noaahh/engram/internal/artifact"
 	"github.com/noaahh/engram/internal/artifactweb"
@@ -167,7 +168,7 @@ func (s *Server) artifactURL(slug string) string { return s.Config.ArtifactsURL 
 
 var (
 	unsafeInTitle = regexp.MustCompile(`[\\/:*?"<>|#^\[\]]+`)
-	ownedKeyRE    = regexp.MustCompile(`^(artifact|url|version|source):`)
+	ownedKeyRE    = regexp.MustCompile(`^["']?(artifact|url|version|source)["']?\s*:`)
 )
 
 // artifactNote returns the path and the new text of an artifact's note,
@@ -191,6 +192,11 @@ func (s *Server) artifactNote(slug string, meta artifact.Meta, version int, summ
 		name := strings.Trim(strings.Join(strings.Fields(unsafeInTitle.ReplaceAllString(meta.Title, " ")), " "), ". ")
 		if name == "" {
 			name = slug
+		}
+		// Leaves room for the slug under the 255 bytes a file name may have.
+		for len(name) > 120 {
+			_, n := utf8.DecodeLastRuneInString(name)
+			name = strings.TrimRight(name[:len(name)-n], " .")
 		}
 		for _, n := range []string{name, name + " " + slug} {
 			path = s.Vault.Join(config.ArtifactsNotesDir + "/" + n + ".md")
@@ -226,7 +232,8 @@ func (s *Server) artifactNote(slug string, meta artifact.Meta, version int, summ
 }
 
 // findArtifactNote finds the note by its frontmatter rather than its name,
-// because people rename and move notes. An empty path means there is none.
+// because people rename and move notes. A conflict copy the sync left counts
+// only if there is no other. An empty path means there is none.
 func (s *Server) findArtifactNote(slug string) (path, text string, err error) {
 	for _, p := range s.Vault.IterNotes() {
 		raw, err := s.Vault.ReadNote(p)
@@ -237,24 +244,32 @@ func (s *Server) findArtifactNote(slug string) (path, text string, err error) {
 		if err != nil {
 			continue
 		}
-		meta, _ := vault.Frontmatter(t)
-		if v, _ := meta.Get("artifact"); v == slug {
+		meta, _ := vault.Frontmatter(strings.ReplaceAll(t, "\r\n", "\n"))
+		if v, _ := meta.Get("artifact"); v != slug {
+			continue
+		}
+		if !strings.Contains(fsutil.Name(p), ".conflict-") {
 			return p, t, nil
 		}
+		if path == "" {
+			path, text = p, t
+		}
 	}
-	return "", "", nil
+	return path, text, nil
 }
 
 // rewriteNote replaces the frontmatter lines engram owns and, when given, the
 // body. Everything else people or agents added stays as it is. The text has
 // frontmatter, or findArtifactNote would not have matched it.
 func rewriteNote(text string, owned []string, summary string) string {
+	crlf := strings.Contains(text, "\r\n")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	end := 4 + strings.Index(text[4:], "\n---")
 	var kept []string
 	skipping := false
 	for _, line := range strings.Split(text[4:end], "\n") {
 		// An owned value someone wrapped over several lines goes as a whole.
-		continuation := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+		continuation := line == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
 		if skipping = ownedKeyRE.MatchString(line) || skipping && continuation; !skipping {
 			kept = append(kept, line)
 		}
@@ -263,7 +278,11 @@ func rewriteNote(text string, owned []string, summary string) string {
 	if summary != "" {
 		body = "\n---\n\n" + summary + "\n"
 	}
-	return "---\n" + strings.Join(append(kept, owned...), "\n") + body
+	text = "---\n" + strings.Join(append(kept, owned...), "\n") + body
+	if crlf {
+		text = strings.ReplaceAll(text, "\n", "\r\n")
+	}
+	return text
 }
 
 // ArtifactGet describes an artifact, or returns one of its files.
@@ -354,8 +373,14 @@ func (s *Server) listenArtifacts() (net.Listener, error) {
 	return ln, nil
 }
 
-func (s *Server) artifactHandler() http.Handler {
+// artifactHandler answers for the names the pages are opened by. The bound
+// address is one of them, because ENGRAM_ARTIFACTS_HOST may be a name that
+// resolves to it, and the preview worker uses the address.
+func (s *Server) artifactHandler(addr net.Addr) http.Handler {
 	hosts := []string{"127.0.0.1", "localhost", "::1", strings.Trim(s.Config.ArtifactsHost, "[]")}
+	if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+		hosts = append(hosts, host)
+	}
 	if u, err := url.Parse(s.Config.ArtifactsURL); err == nil {
 		hosts = append(hosts, u.Hostname())
 	}

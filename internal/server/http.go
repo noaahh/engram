@@ -262,12 +262,14 @@ func (s *Server) RunHTTP(logw io.Writer) error {
 	go func() { served <- srv.Serve(ln) }()
 	// A server of its own, because pages must not share an origin with /mcp.
 	var pageSrv *http.Server
+	stopPreviews := func() {}
 	if pages != nil {
 		logger.Printf("serving artifacts on http://%s, opened as %s", pages.Addr(), s.Config.ArtifactsURL)
-		pageSrv = newHTTPServer(s.artifactHandler(), logger)
+		pageSrv = newHTTPServer(s.artifactHandler(pages.Addr()), logger)
 		defer pageSrv.Close() // nothing to drain: it only answers reads
 		go func() { served <- pageSrv.Serve(pages) }()
-		defer s.startPreviews(pages.Addr())()
+		stopPreviews = s.startPreviews(pages.Addr())
+		defer stopPreviews()
 	}
 
 	select {
@@ -282,6 +284,7 @@ func (s *Server) RunHTTP(logw io.Writer) error {
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
+			stopPreviews() // kills a browser at work, so this takes no time
 			s.Search.Stop()
 		}()
 		logger.Printf("received %s, shutting down", sig)

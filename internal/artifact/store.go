@@ -4,9 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,7 +27,7 @@ const (
 	maxFiles   = 1000
 	maxText    = 8 << 20 // the secret scan needs about 50 times a text's size in memory
 	maxSlug    = 80
-	maxMeta    = 200 // runes in a title, source or note path
+	maxMeta    = 200 // runes in a title or source
 	stagingTag = ".staging-"
 )
 
@@ -94,7 +92,7 @@ func CheckMeta(m Meta) error {
 	if textutil.Strip(m.Title) == "" {
 		return vault.Errorf("title is required")
 	}
-	for _, f := range []struct{ name, value string }{{"title", m.Title}, {"source", m.Source}, {"note", m.Note}} {
+	for _, f := range []struct{ name, value string }{{"title", m.Title}, {"source", m.Source}} {
 		if len([]rune(f.value)) > maxMeta {
 			return vault.Errorf("%s is over %d characters", f.name, maxMeta)
 		}
@@ -197,18 +195,28 @@ func (s *Store) Publish(slug string, base int, meta Meta, files []File) (*Artifa
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	dir := filepath.Join(s.dir, slug)
 	if base == 0 {
-		dir := filepath.Join(s.dir, slug)
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			if errors.Is(err, fs.ErrExist) {
-				return nil, vault.Errorf("artifact %s already exists", slug)
-			}
+		if fsutil.Exists(dir) || fsutil.IsSymlink(dir) {
+			return nil, vault.Errorf("artifact %s already exists", slug)
+		}
+		// Built under a hidden name, which List skips, so that nobody sees an
+		// artifact without its record, not even after a crash.
+		staging, err := os.MkdirTemp(s.dir, stagingTag)
+		if err != nil {
 			return nil, err
 		}
+		defer os.RemoveAll(staging) // a no-op once renamed
 		a := &Artifact{Slug: slug, Meta: meta}
-		if err := s.publish(a, files); err != nil {
-			os.RemoveAll(dir) // this call made it, and nothing in it went live
+		if err := publish(staging, a, files); err != nil {
 			return nil, err
+		}
+		if err := os.Rename(staging, dir); err != nil {
+			return nil, err
+		}
+		if d, err := os.Open(s.dir); err == nil {
+			d.Sync()
+			d.Close()
 		}
 		return a, nil
 	}
@@ -220,7 +228,7 @@ func (s *Store) Publish(slug string, base int, meta Meta, files []File) (*Artifa
 		return nil, err
 	}
 	a.Meta = meta
-	if err := s.publish(a, files); err != nil {
+	if err := publish(dir, a, files); err != nil {
 		return nil, err
 	}
 	return a, nil
@@ -235,10 +243,9 @@ func CheckBase(a *Artifact, base int) error {
 	return nil
 }
 
-// publish writes the next version of a and then its record. Only the record
+// publish writes the next version of a and then its record into dir. Only the record
 // makes a version live, so a crash before that leaves the old one in place.
-func (s *Store) publish(a *Artifact, files []File) error {
-	dir := filepath.Join(s.dir, a.Slug)
+func publish(dir string, a *Artifact, files []File) error {
 	staging, err := os.MkdirTemp(dir, stagingTag)
 	if err != nil {
 		return err
@@ -285,7 +292,7 @@ func (s *Store) Get(slug string) (*Artifact, error) {
 	if !fsutil.Exists(dir) {
 		return nil, vault.NotFoundf("no artifact %s", slug)
 	}
-	data, err := vault.ReadRegularFileWithin(filepath.Join(dir, RecordName), -1, []string{dir})
+	data, err := vault.ReadRegularFileWithin(filepath.Join(dir, RecordName), -1, []string{s.dir})
 	if err != nil {
 		return nil, fmt.Errorf("artifact %s has no readable record: %v", slug, err)
 	}
@@ -341,8 +348,8 @@ func (s *Store) ReadFile(slug string, n int, path string) ([]byte, error) {
 	if checkPath(path) != nil || !slices.Contains(v.Files, path) {
 		return nil, vault.NotFoundf("%s version %d has no file %s", slug, n, textutil.Repr(path))
 	}
-	dir := filepath.Join(s.dir, slug, strconv.Itoa(n))
-	return vault.ReadRegularFileWithin(filepath.Join(dir, filepath.FromSlash(path)), -1, []string{dir})
+	full := filepath.Join(s.dir, slug, strconv.Itoa(n), filepath.FromSlash(path))
+	return vault.ReadRegularFileWithin(full, -1, []string{s.dir})
 }
 
 // Thumb returns the preview image of a version.
@@ -350,7 +357,7 @@ func (s *Store) Thumb(slug string, n int) ([]byte, error) {
 	if checkSlug(slug) != nil || !s.HasThumb(slug, n) {
 		return nil, vault.NotFoundf("no preview")
 	}
-	return vault.ReadRegularFile(s.thumbPath(slug, n), -1)
+	return vault.ReadRegularFileWithin(s.thumbPath(slug, n), -1, []string{s.dir})
 }
 
 // HasThumb reports whether a version has a preview image.

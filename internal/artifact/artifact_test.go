@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -152,6 +153,13 @@ func TestSymlinkInStoreIsNotFollowed(t *testing.T) {
 	os.Symlink(secret, index)
 	_, err := s.ReadFile(a.Slug, 1, IndexName)
 	wantErr(t, err, "symlink")
+	version := filepath.Join(s.dir, a.Slug, "1")
+	os.RemoveAll(version)
+	os.Rename(secret, filepath.Join(filepath.Dir(secret), IndexName))
+	os.Symlink(filepath.Dir(secret), version)
+	if data, err := s.ReadFile(a.Slug, 1, IndexName); err == nil {
+		t.Fatalf("read %q through a symlinked folder", data)
+	}
 }
 
 func TestConcurrentUpdatesHaveOneWinner(t *testing.T) {
@@ -227,4 +235,36 @@ func TestCollect(t *testing.T) {
 	put(filepath.Join(site, ".env"), "A=1")
 	_, err = Collect(site, roots, 100)
 	wantErr(t, err, ".env does not belong")
+}
+
+func TestNewArtifactAppearsWithItsRecord(t *testing.T) {
+	s := newStore(t)
+	files := page("x")
+	for i := range 30 {
+		files = append(files, File{fmt.Sprintf("f%d.js", i), []byte("1")})
+	}
+	done := make(chan error)
+	go func() {
+		_, err := s.Publish("x-1", 0, Meta{Title: "X"}, files)
+		done <- err
+	}()
+	for {
+		select {
+		case err := <-done:
+			list, _, _ := s.List()
+			if err != nil || len(list) != 1 {
+				t.Fatalf("%v %v", list, err)
+			}
+			_, err = s.Publish("x-1", 0, Meta{Title: "X"}, files)
+			wantErr(t, err, "already exists")
+			if entries, _ := os.ReadDir(s.dir); len(entries) != 1 {
+				t.Fatalf("left behind: %v", entries)
+			}
+			return
+		default:
+			if _, warnings, err := s.List(); err != nil || len(warnings) != 0 {
+				t.Fatalf("half an artifact was listed: %v %v", warnings, err)
+			}
+		}
+	}
 }

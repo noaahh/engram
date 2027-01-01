@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -267,5 +268,84 @@ func TestPreviewsAreDrawnOnceInTheBackground(t *testing.T) {
 	stop()
 	if runs := read(t, filepath.Join(tmp, "runs")); runs != "x\nx\n" {
 		t.Errorf("browser ran %d times", strings.Count(runs, "x"))
+	}
+}
+
+func TestArtifactNoteSurvivesSyncAndHandEdits(t *testing.T) {
+	srv, tmp := artifactServer(t, nil)
+	slug := publishFirst(t, srv)
+	notes := filepath.Join(tmp, "vault", "Artifacts")
+	path := filepath.Join(notes, "Recs Q1.md")
+	first := read(t, path)
+	conflict := filepath.Join(notes, "Recs Q1.conflict-20270101-120000.md")
+	write(t, conflict, first)
+	hand := strings.Replace(first, "version: 1\n", "\"version\" : 1\n", 1)
+	hand = strings.Replace(hand, "\n---\n\n", "\nsource: |\n  a\n\n  b\ntags: [keep]\n---\n\n", 1)
+	write(t, path, strings.ReplaceAll(hand, "\n", "\r\n"))
+
+	must(t)(srv.ArtifactPublish(artifactPublishArgs{Slug: &slug, BaseVersion: &one, HTML: p("x")}))
+	got := read(t, path)
+	if strings.Count(got, "\n") != strings.Count(got, "\r\n") {
+		t.Errorf("line endings changed: %q", got)
+	}
+	got = strings.ReplaceAll(got, "\r\n", "\n")
+	if strings.Count(got, "version") != 1 || strings.Count(got, "source") != 1 || strings.Contains(got, "  b") ||
+		!strings.Contains(got, "version: 2\n") || !strings.Contains(got, "tags: [keep]\n") {
+		t.Errorf("note: %s", got)
+	}
+	if read(t, conflict) != first {
+		t.Error("the conflict copy was updated")
+	}
+	if entries, _ := os.ReadDir(notes); len(entries) != 2 {
+		t.Errorf("a second note was written: %v", entries)
+	}
+}
+
+func TestLongTitlesGetANote(t *testing.T) {
+	srv, tmp := artifactServer(t, nil)
+	for _, title := range []string{strings.Repeat("a", 200), strings.Repeat("\u3042", 200), strings.Repeat("a", 200)} {
+		out := must(t)(srv.ArtifactPublish(artifactPublishArgs{Title: &title, HTML: p("x"), Summary: p("For [[Recs]].")}))
+		if strings.Contains(out, "WARNINGS") {
+			t.Errorf("%s", out)
+		}
+	}
+	if entries, _ := os.ReadDir(filepath.Join(tmp, "vault", "Artifacts")); len(entries) != 3 {
+		t.Errorf("notes: %v", entries)
+	}
+}
+
+func TestBoundAddressIsServed(t *testing.T) {
+	srv, _ := artifactServer(t, func(c *config.Config) { c.ArtifactsHost = "box.test" })
+	h := srv.artifactHandler(&net.TCPAddr{IP: net.IPv4(100, 64, 1, 2), Port: 8768})
+	for host, want := range map[string]int{"100.64.1.2:8768": 200, "box.test:8768": 200, "100.64.1.3:8768": 421} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		if h.ServeHTTP(w, r); w.Code != want {
+			t.Errorf("%s: %d, want %d", host, w.Code, want)
+		}
+	}
+}
+
+func TestStoppingKillsAHangingBrowser(t *testing.T) {
+	tmp := t.TempDir()
+	browser, started := filepath.Join(tmp, "browser"), filepath.Join(tmp, "started")
+	if err := os.WriteFile(browser, []byte("#!/bin/sh\necho >"+started+"\nsleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := artifactServer(t, func(c *config.Config) { c.ArtifactsBrowser = browser })
+	publishFirst(t, srv)
+	stop := srv.startPreviews(&net.TCPAddr{Port: 1})
+	for range 200 {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	begin := time.Now()
+	stop()
+	stop()
+	if took := time.Since(begin); took > 5*time.Second {
+		t.Errorf("stopping took %s", took)
 	}
 }

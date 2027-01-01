@@ -36,7 +36,9 @@ func TestArtifactSettings(t *testing.T) {
 		{"must be like", []string{"ENGRAM_ARTIFACTS_URL", "box"}},
 		{"non-loopback", []string{"ENGRAM_ARTIFACTS_HOST", "0.0.0.0"}},
 		{"non-loopback", []string{"ENGRAM_ARTIFACTS_HOST", "0.0.0.0", "ENGRAM_ALLOW_REMOTE", "1"}},
-		{"ENGRAM_SKIP_DIRS", []string{"ENGRAM_SKIP_DIRS", "Artifacts"}},
+		{"must be like", []string{"ENGRAM_ARTIFACTS_URL", "https://box:"}},
+		{"must be like", []string{"ENGRAM_ARTIFACTS_URL", "https://box:99999"}},
+		{"ENGRAM_SKIP_DIRS", []string{"ENGRAM_SKIP_DIRS", "artifacts"}},
 	} {
 		if _, err := load(c.kv...); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%v: expected %q, got %v", c.kv, c.want, err)

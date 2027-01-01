@@ -16,14 +16,17 @@ const previewTimeout = 30 * time.Second
 
 // startPreviews draws the live version of every artifact that has no preview
 // yet, now and after each publish, one at a time. It returns a function that
-// stops the work and waits for it.
+// stops the work and waits for it, and may be called twice.
 func (s *Server) startPreviews(addr net.Addr) (stop func()) {
 	if s.Config.ArtifactsBrowser == "" || s.Config.ReadOnly {
 		return func() {}
 	}
 	host, port, _ := net.SplitHostPort(addr.String())
-	if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
+	switch ip := net.ParseIP(host); {
+	case ip == nil || ip.IsUnspecified() && ip.To4() != nil:
 		host = "127.0.0.1"
+	case ip.IsUnspecified():
+		host = "::1"
 	}
 	base := "http://" + net.JoinHostPort(host, port)
 	ctx, cancel := context.WithCancel(context.Background())

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -409,7 +410,7 @@ func Load(getenv func(string) (string, bool), ov Overrides) (*Config, error) {
 		return nil, err
 	}
 	c.ArtifactsURL = strings.TrimSuffix(textutil.Strip(get("ENGRAM_ARTIFACTS_URL")), "/")
-	c.ArtifactsBrowser = textutil.Strip(get("ENGRAM_ARTIFACTS_BROWSER"))
+	c.ArtifactsBrowser = fsutil.ExpandUser(textutil.Strip(get("ENGRAM_ARTIFACTS_BROWSER")))
 	if c.ArtifactsDir != "" {
 		if err := c.validateArtifacts(); err != nil {
 			return nil, err
@@ -454,13 +455,14 @@ func (c *Config) validateArtifacts() error {
 	if fsutil.IsRelativeTo(dir, vault) || fsutil.IsRelativeTo(vault, dir) {
 		return errorf("ENGRAM_ARTIFACTS_DIR must be outside the vault, so that pages do not sync with the notes")
 	}
-	if contains(c.SkipDirs, ArtifactsNotesDir) {
+	// Without case, as the vault compares them.
+	if slices.ContainsFunc(c.SkipDirs, func(d string) bool { return strings.EqualFold(d, ArtifactsNotesDir) }) {
 		return errorf("ENGRAM_SKIP_DIRS must not hold %s while ENGRAM_ARTIFACTS_DIR is set; the notes about artifacts go there", ArtifactsNotesDir)
 	}
 	if c.ArtifactsURL != "" {
 		u, err := url.Parse(c.ArtifactsURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
-			c.ArtifactsURL != u.Scheme+"://"+u.Host {
+			c.ArtifactsURL != u.Scheme+"://"+u.Host || !validPort(u) {
 			return errorf("ENGRAM_ARTIFACTS_URL must be like https://host or http://host:port, got %s", textutil.Repr(c.ArtifactsURL))
 		}
 	}
@@ -469,6 +471,14 @@ func (c *Config) validateArtifacts() error {
 			"ENGRAM_ALLOW_REMOTE=1 and ENGRAM_ARTIFACTS_URL", textutil.Repr(c.ArtifactsHost))
 	}
 	return nil
+}
+
+func validPort(u *url.URL) bool {
+	if u.Port() == "" {
+		return !strings.HasSuffix(u.Host, ":")
+	}
+	n, err := strconv.Atoi(u.Port())
+	return err == nil && n >= 1 && n <= 65535
 }
 
 // FromEnviron adapts os.LookupEnv for Load.
