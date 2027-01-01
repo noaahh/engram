@@ -159,8 +159,8 @@ func (s *Server) registerTools() {
 	}
 	if s.Artifacts != nil {
 		addTool(s, "artifact_publish", "Publish an HTML page at a stable URL and describe it in a searchable note. "+
-			"Pass slug and base_version to publish a new version of an existing one. Pages run sandboxed: no network "+
-			"requests, no localStorage, no ES module files; libraries only from cdnjs, jsdelivr or unpkg. "+
+			"Pass slug and base_version to publish a new version of an existing one. Pages run sandboxed: no fetch, "+
+			"no localStorage, no ES module files; libraries only from cdnjs, jsdelivr or unpkg. "+
 			"Self-contained HTML works best.", writeHints,
 			func(_ context.Context, _ *mcp.CallToolRequest, a artifactPublishArgs) (string, error) {
 				return s.ArtifactPublish(a)

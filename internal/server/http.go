@@ -267,6 +267,7 @@ func (s *Server) RunHTTP(logw io.Writer) error {
 		pageSrv = newHTTPServer(s.artifactHandler(), logger)
 		defer pageSrv.Close() // nothing to drain: it only answers reads
 		go func() { served <- pageSrv.Serve(pages) }()
+		defer s.startPreviews(pages.Addr())()
 	}
 
 	select {

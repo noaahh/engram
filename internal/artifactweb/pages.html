@@ -10,20 +10,21 @@
 
 {{define "gallery"}}{{template "head" "Artifacts"}}
 <body>
-<main>
 <header>
-<h1>Artifacts <small>{{.Total}}</small></h1>
+<a class="brand" href="/">engram</a>
 <form action="/" role="search">
-<input type="search" name="q" value="{{.Q}}" placeholder="Search title or source" aria-label="Search artifacts">
-<button>Search</button>
+<input type="search" name="q" value="{{.Q}}" placeholder="Search artifacts" aria-label="Search artifacts">
 </form>
 </header>
+<main>
+<h1>Artifacts <span>{{if .Q}}{{len .List}} of {{end}}{{.Total}}</span></h1>
 {{range .Warnings}}<p class="notice">{{.}}</p>{{end}}
 {{if .List}}<ul>
 {{range .List}}{{$v := .Live}}<li><a href="/a/{{.Slug}}">
+{{if .Thumb}}<img src="/thumb/{{.Slug}}/{{$v.N}}" alt="" width="600" height="450" loading="lazy">{{else}}<i></i>{{end}}
 <strong>{{.Title}}</strong>
-<span><time datetime="{{$v.Created.Format "2006-01-02T15:04:05Z07:00"}}">{{ago $v.Created}}</time> · v{{$v.N}} · {{size $v.Bytes}}</span>
-{{with .Source}}<span class="source">{{.}}</span>{{end}}
+<span>{{with .Source}}{{.}} · {{end}}<time datetime="{{$v.Created.Format "2006-01-02T15:04:05Z07:00"}}">{{ago $v.Created}}</time></span>
+<span>{{size $v.Bytes}}{{if gt $v.N 1}} · v{{$v.N}}{{end}}</span>
 </a></li>
 {{end}}</ul>
 {{else if .Q}}<p class="empty">Nothing matches “{{.Q}}”. <a href="/">Show all</a></p>
@@ -34,7 +35,7 @@
 
 {{define "viewer"}}{{template "head" .A.Title}}
 <body class="viewer">
-<nav>
+{{if not .Bare}}<nav>
 <a class="back" href="/">Artifacts</a>
 <h1>{{.A.Title}}</h1>
 <details>
@@ -48,7 +49,7 @@
 </div>
 </details>
 </nav>
-{{if .Old}}<p class="notice">This is an older version. <a href="/a/{{.A.Slug}}">Open the latest</a></p>{{end}}
+{{if .Old}}<p class="notice">This is an older version. <a href="/a/{{.A.Slug}}">Open the latest</a></p>{{end}}{{end}}
 <iframe src="/raw/{{.A.Slug}}/{{.V.N}}/" title="{{.A.Title}}" sandbox="{{.Sandbox}}" allow="fullscreen; clipboard-write"></iframe>
 </body>
 </html>{{end}}

@@ -337,3 +337,30 @@ func (s *Store) ReadFile(slug string, n int, path string) ([]byte, error) {
 	dir := filepath.Join(s.dir, slug, strconv.Itoa(n))
 	return vault.ReadRegularFileWithin(filepath.Join(dir, filepath.FromSlash(path)), -1, []string{dir})
 }
+
+// Thumb returns the preview image of a version.
+func (s *Store) Thumb(slug string, n int) ([]byte, error) {
+	a, err := s.Get(slug)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := a.Version(n); !ok || !s.HasThumb(slug, n) {
+		return nil, vault.NotFoundf("no preview")
+	}
+	return vault.ReadRegularFile(s.thumbPath(slug, n), -1)
+}
+
+// HasThumb reports whether a version has a preview image.
+func (s *Store) HasThumb(slug string, n int) bool { return fsutil.IsFile(s.thumbPath(slug, n)) }
+
+// SaveThumb stores the preview image of a version, next to its folder.
+func (s *Store) SaveThumb(slug string, n int, png []byte) error {
+	if err := checkSlug(slug); err != nil {
+		return err
+	}
+	return fsutil.AtomicWrite(s.thumbPath(slug, n), png)
+}
+
+func (s *Store) thumbPath(slug string, n int) string {
+	return filepath.Join(s.dir, slug, strconv.Itoa(n)+".png")
+}

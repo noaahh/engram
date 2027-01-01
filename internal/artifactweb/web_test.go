@@ -44,7 +44,7 @@ func do(h http.Handler, method, target, host string, header ...string) *httptest
 func TestHostAllowList(t *testing.T) {
 	h, _, _ := setup(t)
 	for host, want := range map[string]int{
-		"localhost:8767": 200, "LOCALHOST": 200, "[::1]:8767": 200, "[::1]": 200, "box.ts.net": 200,
+		"localhost:8768": 200, "LOCALHOST": 200, "[::1]:8768": 200, "[::1]": 200, "box.ts.net": 200,
 		"evil.test": 421, "": 421, "localhost.evil.test": 421, "localhost;script-src *": 421, "localhost:1;x": 421,
 	} {
 		if got := do(h, "GET", "/", host).Code; got != want {
@@ -56,13 +56,13 @@ func TestHostAllowList(t *testing.T) {
 func TestRawFilesAreSandboxed(t *testing.T) {
 	h, raw, _ := setup(t)
 	for path, kind := range map[string]string{"": "text/html; charset=utf-8", "index.html": "text/html; charset=utf-8", "a.svg": "image/svg+xml"} {
-		w := do(h, "GET", raw+path, "localhost:8767")
+		w := do(h, "GET", raw+path, "localhost:8768")
 		csp := w.Header().Get("Content-Security-Policy")
 		if w.Code != 200 || w.Header().Get("Content-Type") != kind || w.Header().Get("X-Content-Type-Options") != "nosniff" {
 			t.Fatalf("%q: %d %v", path, w.Code, w.Header())
 		}
 		for _, want := range []string{"sandbox allow-scripts", "default-src 'none'", "connect-src 'none'", "form-action 'none'",
-			"frame-src 'none'", "base-uri 'none'", "frame-ancestors 'self' http://localhost:8767 https://localhost:8767"} {
+			"frame-src 'none'", "base-uri 'none'", "frame-ancestors 'self' http://localhost:8768 https://localhost:8768"} {
 			if !strings.Contains(csp, want) {
 				t.Errorf("%q: policy lacks %q: %s", path, want, csp)
 			}
@@ -130,5 +130,25 @@ func TestRefusals(t *testing.T) {
 		if got := do(h, method, "/", "localhost").Code; got != 405 {
 			t.Errorf("%s: %d", method, got)
 		}
+	}
+}
+
+func TestPreviews(t *testing.T) {
+	h, _, dir := setup(t)
+	if w := do(h, "GET", "/thumb/recs-1/2", "localhost"); w.Code != 404 {
+		t.Errorf("missing preview: %d", w.Code)
+	}
+	if body := do(h, "GET", "/", "localhost").Body.String(); strings.Contains(body, "<img") {
+		t.Error("the gallery links a preview that is not there")
+	}
+	os.WriteFile(filepath.Join(dir, "recs-1", "2.png"), []byte("png"), 0o644)
+	if w := do(h, "GET", "/thumb/recs-1/2", "localhost"); w.Code != 200 || w.Body.String() != "png" {
+		t.Errorf("preview: %d %q", w.Code, w.Body)
+	}
+	if body := do(h, "GET", "/", "localhost").Body.String(); !strings.Contains(body, `src="/thumb/recs-1/2"`) {
+		t.Error("the gallery does not show the preview")
+	}
+	if body := do(h, "GET", "/a/recs-1?bare", "localhost").Body.String(); strings.Contains(body, "<nav>") || !strings.Contains(body, "<iframe") {
+		t.Error("the bare viewer is not just the page")
 	}
 }

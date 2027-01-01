@@ -116,7 +116,7 @@ func TestArtifactNoteFollowsItsArtifact(t *testing.T) {
 	}
 
 	out := must(t)(srv.ArtifactGet(artifactGetArgs{Slug: slug, FromLine: 1, MaxLines: 9}))
-	if !strings.Contains(out, "live version: 4") || !strings.Contains(out, "url: http://127.0.0.1:8767/a/"+slug) {
+	if !strings.Contains(out, "live version: 4") || !strings.Contains(out, "url: http://127.0.0.1:8768/a/"+slug) {
 		t.Errorf("get: %s", out)
 	}
 	out = must(t)(srv.ArtifactGet(artifactGetArgs{Slug: slug, Version: &one, File: p("index.html"), FromLine: 1, MaxLines: 9}))
@@ -235,4 +235,37 @@ func TestTakenArtifactsPortFailsStartup(t *testing.T) {
 		c.MCPPort, c.ArtifactsPort = freePort(t), ln.Addr().(*net.TCPAddr).Port
 	})
 	wantErr(t, srv.RunHTTP(io.Discard), "cannot serve artifacts")
+}
+
+func TestPreviewsAreDrawnOnceInTheBackground(t *testing.T) {
+	tmp := t.TempDir()
+	// Writes what it was asked to open to the file named by --screenshot.
+	browser := filepath.Join(tmp, "browser")
+	script := "#!/bin/sh\nfor a; do case $a in --screenshot=*) out=${a#--screenshot=};; esac; done\n" +
+		"echo x >>" + tmp + "/runs\nprintf %s \"$a\" >\"$out\"\n"
+	if err := os.WriteFile(browser, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := artifactServer(t, func(c *config.Config) { c.ArtifactsBrowser = browser })
+	slug := publishFirst(t, srv)
+	stop := srv.startPreviews(&net.TCPAddr{Port: 1234})
+	wait := func(n int) string {
+		for range 200 {
+			if png, err := srv.Artifacts.Thumb(slug, n); err == nil {
+				return string(png)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("no preview of version %d", n)
+		return ""
+	}
+	if got := wait(1); got != "http://127.0.0.1:1234/a/"+slug+"?v=1&bare" {
+		t.Errorf("opened %q", got)
+	}
+	must(t)(srv.ArtifactPublish(artifactPublishArgs{Slug: &slug, BaseVersion: &one, HTML: p("x")}))
+	wait(2)
+	stop()
+	if runs := read(t, filepath.Join(tmp, "runs")); runs != "x\nx\n" {
+		t.Errorf("browser ran %d times", strings.Count(runs, "x"))
+	}
 }

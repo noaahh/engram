@@ -72,7 +72,8 @@ type Server struct {
 
 	vaultLock sync.Mutex
 
-	artifactsErr error // why Artifacts could not be opened
+	artifactsErr error         // why Artifacts could not be opened
+	previewDue   chan struct{} // wakes the preview worker after a publish
 
 	startupCode string
 	codeDigest  func() string
@@ -94,6 +95,7 @@ func New(cfg *config.Config) *Server {
 		codeDigest:    executableDigest,
 		resources:     map[string]bool{},
 		resourceByURI: map[string]int{},
+		previewDue:    make(chan struct{}, 1),
 	}
 	if cfg.CryptSync {
 		s.Sync = cryptsync.New(cfg, &s.vaultLock, s.handlePullChanged)

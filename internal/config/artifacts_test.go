@@ -15,13 +15,13 @@ func TestArtifactSettings(t *testing.T) {
 		return Load(FromMap(env), Overrides{})
 	}
 	c, err := load()
-	if err != nil || !c.ArtifactsEnabled() || c.ArtifactsURL != "http://127.0.0.1:8767" {
+	if err != nil || !c.ArtifactsEnabled() || c.ArtifactsURL != "http://127.0.0.1:8768" {
 		t.Fatalf("%+v %v", c, err)
 	}
-	if c, err = load("ENGRAM_ARTIFACTS_URL", "https://box.ts.net:8767/"); err != nil || c.ArtifactsURL != "https://box.ts.net:8767" {
+	if c, err = load("ENGRAM_ARTIFACTS_URL", "https://box.ts.net:8768/"); err != nil || c.ArtifactsURL != "https://box.ts.net:8768" {
 		t.Fatalf("%+v %v", c, err)
 	}
-	if _, err = load("ENGRAM_ARTIFACTS_HOST", "0.0.0.0", "ENGRAM_ALLOW_REMOTE", "1", "ENGRAM_ARTIFACTS_URL", "http://box:8767"); err != nil {
+	if _, err = load("ENGRAM_ARTIFACTS_HOST", "0.0.0.0", "ENGRAM_ALLOW_REMOTE", "1", "ENGRAM_ARTIFACTS_URL", "http://box:8768"); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {

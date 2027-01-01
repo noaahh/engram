@@ -90,6 +90,7 @@ type Config struct {
 	ArtifactsPort    int
 	ArtifactsURL     string // base URL people open, without a trailing slash
 	MaxArtifactBytes int    // largest version, all files together
+	ArtifactsBrowser string // Chromium that draws the gallery's previews; empty means none
 }
 
 // ArtifactsNotesDir is the vault folder for the notes that describe artifacts.
@@ -126,7 +127,7 @@ func Defaults() Config {
 		MaxNoteBytes:        512 * 1024,
 		MaxAttachmentBytes:  4 * 1024 * 1024,
 		ArtifactsHost:       "127.0.0.1",
-		ArtifactsPort:       8767,
+		ArtifactsPort:       8768,
 		MaxArtifactBytes:    32 * 1024 * 1024,
 	}
 }
@@ -413,6 +414,7 @@ func Load(getenv func(string) (string, bool), ov Overrides) (*Config, error) {
 	if c.MaxArtifactBytes, err = parseInt(getenv, "ENGRAM_MAX_ARTIFACT_BYTES", c.MaxArtifactBytes, 1024); err != nil {
 		return nil, err
 	}
+	c.ArtifactsBrowser = textutil.Strip(get("ENGRAM_ARTIFACTS_BROWSER"))
 	if c.ArtifactsDir != "" {
 		if err := c.validateArtifacts(); err != nil {
 			return nil, err

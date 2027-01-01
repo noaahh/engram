@@ -133,6 +133,11 @@ func (s *Server) ArtifactPublish(a artifactPublishArgs) (string, error) {
 		result = fmt.Sprintf("published %s version %d\nurl: %s\nnote: %s\nto change it, publish with slug=%s and base_version=%d",
 			slug, n, s.artifactURL(slug), meta.Note, slug, n)
 
+		select {
+		case s.previewDue <- struct{}{}:
+		default: // already due
+		}
+
 		// The page is live from here on, so a failure is a warning.
 		err = os.MkdirAll(filepath.Dir(note), 0o777)
 		if err == nil {

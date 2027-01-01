@@ -1,8 +1,9 @@
 // Package artifactweb serves published artifacts to browsers, read-only.
 //
 // The pages are untrusted JavaScript written by agents. They get an opaque
-// origin and no network access, and this handler must never share a listener
-// with the MCP endpoint, which needs no token on loopback.
+// origin and may load only their own files and a few CDNs, and this handler
+// must never share a listener with the MCP endpoint, which needs no token on
+// loopback.
 package artifactweb
 
 import (
@@ -60,6 +61,7 @@ func Handler(store *artifact.Store, hosts []string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", h.gallery)
 	mux.HandleFunc("GET /a/{slug}", h.viewer)
+	mux.HandleFunc("GET /thumb/{slug}/{n}", h.thumb)
 	mux.HandleFunc("GET /raw/{slug}/{n}/{path...}", h.raw)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !hostRE.MatchString(r.Host) || !slices.ContainsFunc(hosts, func(a string) bool {
@@ -90,10 +92,14 @@ func (h *handler) gallery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	var list []*artifact.Artifact
+	type card struct {
+		*artifact.Artifact
+		Thumb bool
+	}
+	var list []card
 	for _, a := range all {
 		if strings.Contains(vault.Fold(a.Title+" "+a.Slug+" "+a.Source), vault.Fold(q)) {
-			list = append(list, a)
+			list = append(list, card{a, h.store.HasThumb(a.Slug, a.Live().N)})
 		}
 	}
 	h.page(w, r, "gallery", map[string]any{"Q": q, "List": list, "Total": len(all), "Warnings": warnings})
@@ -118,7 +124,21 @@ func (h *handler) viewer(w http.ResponseWriter, r *http.Request) {
 	newestFirst := slices.Clone(a.Versions)
 	slices.Reverse(newestFirst)
 	h.page(w, r, "viewer", map[string]any{"A": a, "V": shown, "Old": shown.N != a.Live().N,
-		"Versions": newestFirst, "Sandbox": sandbox})
+		"Versions": newestFirst, "Sandbox": sandbox, "Bare": r.URL.Query().Has("bare")})
+}
+
+func (h *handler) thumb(w http.ResponseWriter, r *http.Request) {
+	n, _ := strconv.Atoi(r.PathValue("n"))
+	png, err := h.store.Thumb(r.PathValue("slug"), n)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Write(png)
 }
 
 func (h *handler) page(w http.ResponseWriter, r *http.Request, name string, data any) {
@@ -130,7 +150,7 @@ func (h *handler) page(w http.ResponseWriter, r *http.Request, name string, data
 	self := origins(r)
 	// frame-src is what stops a page from navigating its own frame to
 	// another site with data in the URL.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src "+styleHash+"; frame-src "+self+
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src "+styleHash+"; img-src "+self+"; frame-src "+self+
 		"; form-action "+self+"; base-uri 'none'; frame-ancestors 'none'")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
