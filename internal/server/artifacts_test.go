@@ -136,7 +136,7 @@ func TestArtifactRefusalsPublishNothing(t *testing.T) {
 		"needs base_version":       {HTML: p("x"), Slug: p("t-1")},
 		"goes with slug":           {HTML: p("x"), BaseVersion: &one},
 		"no artifact":              {HTML: p("x"), Slug: p("t-1"), BaseVersion: &one},
-		"outside the folders":      {Path: p("/etc"), Title: p("t"), Summary: p("s")},
+		"outside the folders":      {Path: &tmp, Title: p("t"), Summary: p("s")},
 		"index.html: content":      {HTML: &secret, Title: p("t"), Summary: p("s")},
 		"content matches secret":   {HTML: p("x"), Title: p("t"), Summary: &secret},
 		"malformed or single line": {HTML: p("x"), Title: p("a\nb"), Summary: p("s")},
